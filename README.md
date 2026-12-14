@@ -3,13 +3,69 @@
 Combotux is a single-file, read-only Linux compromise triage script inspired by
 tools such as ComboFix. It gives experienced administrators evidence to review.
 It does not kill processes, delete files, disable services, install packages,
-contact external services, or perform automatic cleanup.
+or perform automatic cleanup. It scans the local machine by default and can
+optionally scan specified hosts over SSH.
 
 ```sh
 sudo bash ./combotux.sh
 sudo bash ./combotux.sh --days 14 --deep
 bash ./combotux.sh --help
 ```
+
+## Scanning over SSH
+
+Use the same script from a central jump host:
+
+```sh
+bash ./combotux.sh -h root@server.example.org
+bash ./combotux.sh --host admin@server.example.org --sudo --days 14
+bash ./combotux.sh -f hosts.txt
+bash ./combotux.sh --fleet hosts.txt --sudo --deep --no-color > fleet-report.txt
+```
+
+`-h` selects a host; use `--help` for help. `--host` and `--fleet` are mutually
+exclusive. `--sudo` is valid only in SSH mode and runs the target scanner through
+`sudo -n`, requiring an already configured noninteractive sudo policy. Without
+it, the scan runs as the SSH login user; use `root@host` or configure `User` in
+SSH config when appropriate. Non-root remote scans report limited coverage.
+
+`hosts.txt` contains one destination per line:
+
+```text
+# Production hosts
+root@web01.example.org
+root@db01.example.org
+backup-alias
+```
+
+Blank lines and full-line comments are ignored, surrounding whitespace is
+trimmed, and CRLF files and missing final newlines are accepted. Destinations may
+be DNS names, IPv4 addresses, unbracketed IPv6 addresses, or simple SSH aliases,
+optionally prefixed with `user@`. Hosts run sequentially in file order; duplicate
+entries are scanned again. The entire list is validated before connecting.
+
+SSH uses your existing configuration for identities, users, ports, and jump
+hosts. Configure nonstandard ports with `Port` in `~/.ssh/config`; do not append
+`:port` to a destination. Authentication is noninteractive, so set up SSH keys or
+an agent first. Host keys must already be trusted in your known-hosts files.
+Combotux does not disable host-key verification or automatically accept new keys.
+The connection timeout is 10 seconds, with server keepalives for dead connections;
+there is no overall timeout for a running scan.
+
+The controller streams its local script to Bash on each target through SSH stdin,
+without installing a script or writing a temporary script file remotely. Only
+scan settings (`--days`, `--deep`, and the resolved color setting) are forwarded;
+SSH targets never receive the fleet list. The controller may run on macOS or
+Linux with Bash and OpenSSH; target hosts must meet the Linux requirements below.
+SSH mode requires running a readable local script file.
+
+Each host gets a labeled report, followed by a fleet summary that distinguishes
+findings, incomplete scans, and SSH/remote-command failures. A failed host does
+not stop subsequent scans. The overall exit status is 2 if any host fails or is
+incomplete, otherwise 1 if any host reports findings, otherwise 0. A missing,
+empty, or invalid fleet list returns 64. Remote scan completion uses distinct
+transport statuses internally, so a failed sudo invocation cannot be confused
+with the scanner's "findings present" status.
 
 Color is enabled on terminals by default. Use `--no-color`, `--color always`, or
 `NO_COLOR=1` to control it. Redirect stdout to save a report; traversal diagnostics
@@ -33,7 +89,7 @@ distribution smoke tests are still required before production rollout. Container
 can exercise userspace compatibility but cannot validate every kernel, init
 system, filesystem, or procfs restriction.
 
-Run with root privileges for broad visibility. Without root, the report marks
+Run the target scan with root privileges for broad visibility. Without root, the report marks
 coverage incomplete. Missing package databases and observable traversal failures
 also count as coverage gaps. All findings are still printed in an incomplete scan.
 
@@ -116,11 +172,14 @@ multiline constructions, and other persistence mechanisms.
 change configuration or remediate the host. Reads may update access times and
 produce audit records. For high-assurance investigations, corroborate with logs,
 trusted package manifests, trusted tooling, or offline evidence.
+SSH mode also produces ordinary SSH and optional sudo login/audit records.
 
 ## Development
 
 The distributed tool is just `combotux.sh`. Tests use Python's standard library
-and isolated fixtures; they do not scan host persistence directories.
+and isolated fixtures; they do not scan host persistence directories or connect
+to real SSH hosts. SSH tests capture the script payload, execute its wrapper
+locally with a harmless version request, and simulate scan and transport statuses.
 
 ```sh
 bash -n combotux.sh

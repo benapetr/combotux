@@ -2,7 +2,7 @@
 # Combotux: read-only Linux compromise triage. Bash 3.2+; no cleanup.
 # No set -e: inaccessible files and disappearing processes are normal here.
 
-VERSION=0.1.0
+VERSION=0.2.0
 ROOT=
 PROC=/proc
 RECENT_DAYS=7
@@ -28,6 +28,9 @@ Usage: bash combotux.sh [options]
   --deep            Also inspect executable regular files throughout /usr
   --color MODE      auto (default), always, never; NO_COLOR disables auto color
   --no-color        Plain output
+  -h, --host HOST   Scan HOST over SSH (also accepts user@host or SSH aliases)
+  -f, --fleet FILE  Scan newline-separated hosts from FILE over SSH, in order
+  --sudo            Use noninteractive sudo on SSH targets
   --help            Show help
   --version         Show version
 
@@ -35,6 +38,8 @@ Run as root for the fullest visibility. Nothing is cleaned, stopped, or changed.
 Exit: 0 = no findings, 1 = findings, 2 = incomplete scan, 64 = usage error.
 An incomplete scan takes precedence over findings. Findings are heuristics,
 not a malware verdict. Reads may update access times or generate audit logs.
+SSH uses existing keys/config and known host keys, without interactive prompts.
+Remote scans stream this script to bash; no remote script file is installed.
 EOF
 }
 
@@ -379,13 +384,107 @@ scan_binaries() {
     safe_line "Executable files inspected: $FILES"
 }
 
+valid_target() {
+    local host=$1 user
+    case $host in
+        *@*) user=${host%%@*}; host=${host#*@}
+             [[ $user =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || return 1 ;;
+    esac
+    [[ $host =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$ ]] ||
+        { [[ $host == *:* ]] && [[ $host =~ ^[a-fA-F0-9:]+$ ]]; }
+}
+
+init_color() {
+    RED= YELLOW= CYAN= RESET=
+    if [ "$COLOR" = always ] || { [ "$COLOR" = auto ] && [ -t 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-dumb}" != dumb ]; }; then
+        RED=$'\033[31m'; YELLOW=$'\033[33m'; CYAN=$'\033[36m'; RESET=$'\033[0m'
+    fi
+}
+
+run_remote() {
+    local mode=$1 input=$2 use_sudo=$3 source=${BASH_SOURCE[0]} host line
+    local hosts=() codes=() command color=never rc result i
+    local clean=0 findings=0 incomplete=0 failed=0 overall=0
+    command -v ssh >/dev/null 2>&1 || { printf 'Missing required utility: ssh\n' >&2; return 2; }
+    if [ ! -f "$source" ] || [ ! -r "$source" ]; then
+        printf 'SSH mode requires running a readable local script file.\n' >&2
+        return 2
+    fi
+    if [ "$mode" = host ]; then
+        hosts=("$input")
+    else
+        if [ ! -f "$input" ] || [ ! -r "$input" ]; then
+            safe_line "Cannot read fleet file: $input" >&2; return 64
+        fi
+        # Read and validate everything before connecting. SSH gets script stdin,
+        # never the host list, so it cannot consume the next host's line.
+        while IFS= read -r line || [ -n "$line" ]; do
+            host=${line#"${line%%[![:space:]]*}"}
+            host=${host%"${host##*[![:space:]]}"}
+            case $host in ''|\#*) continue ;; esac
+            hosts[${#hosts[@]}]=$host
+        done < "$input"
+    fi
+    if [ "${#hosts[@]}" -eq 0 ]; then printf 'No hosts specified.\n' >&2; return 64; fi
+    for host in "${hosts[@]}"; do
+        valid_target "$host" || { safe_line "Invalid SSH target: $host" >&2; return 64; }
+    done
+    # Resolve auto color on the controller; remote stdout has no terminal.
+    [ -z "$RED" ] || color=always
+    # Only validated numeric/enumerated values enter this remote shell command.
+    # Targets are passed separately to ssh, never interpolated into shell code.
+    # Reserve 20/21/22 for completed scanner invocations. In particular, sudo's
+    # exit 1 must not be mistaken for a scan that successfully found issues.
+    command='bash -c '\''source /dev/stdin || exit 70
+main "$@"
+rc=$?
+case $rc in 0|1|2) exit $((20 + rc));; *) exit 70;; esac'\'' combotux'
+    command="$command --days $RECENT_DAYS --color $color"
+    [ "$DEEP" -eq 0 ] || command="$command --deep"
+    [ "$use_sudo" -eq 0 ] || command="sudo -n $command"
+    trap 'printf "\nSSH scan interrupted; results incomplete.\n" >&2; exit 2' INT TERM
+    for host in "${hosts[@]}"; do
+        section "SSH host: $host"
+        ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -- "$host" "$command" < "$source"
+        rc=$?; codes[${#codes[@]}]=$rc
+        case $rc in
+            20) clean=$((clean + 1)) ;;
+            21) findings=$((findings + 1)); [ "$overall" -ne 0 ] || overall=1 ;;
+            22) incomplete=$((incomplete + 1)); overall=2 ;;
+            *) failed=$((failed + 1)); overall=2 ;;
+        esac
+        safe_line "SSH host finished: $host (transport exit=$rc)"
+    done
+    section 'SSH summary'
+    for ((i=0; i<${#hosts[@]}; i++)); do
+        case ${codes[$i]} in
+            20) result='completed without findings (scan exit=0)' ;;
+            21) result='findings present (scan exit=1)' ;;
+            22) result='incomplete scan (scan exit=2)' ;;
+            255) result='SSH connection/authentication failure' ;;
+            *) result='remote command or transport failure' ;;
+        esac
+        safe_line "${hosts[$i]}: $result (transport exit=${codes[$i]})"
+    done
+    safe_line "Hosts: ${#hosts[@]}; without findings=$clean findings=$findings incomplete=$incomplete failed=$failed"
+    return "$overall"
+}
+
 main() {
-    local option
+    local option mode= input= use_sudo=0
     while [ "$#" -gt 0 ]; do
         option=$1; shift
         case $option in
-            --help|-h) usage; return 0 ;;
+            --help) usage; return 0 ;;
             --version) printf 'Combotux %s\n' "$VERSION"; return 0 ;;
+            -h|--host|-f|--fleet)
+                [ "$#" -gt 0 ] && [ -n "$1" ] || { usage >&2; return 64; }
+                [ -z "$mode" ] || { printf 'Specify exactly one --host or --fleet option.\n' >&2; return 64; }
+                case $option in -h|--host) mode=host ;; *) mode=fleet ;; esac
+                input=$1; shift ;;
+            --sudo) use_sudo=1 ;;
             --days)
                 [ "$#" -gt 0 ] || { usage >&2; return 64; }
                 case $1 in ''|*[!0-9]*|0*) printf 'Invalid --days value\n' >&2; return 64 ;; esac
@@ -403,17 +502,18 @@ main() {
     export LC_ALL=C
     # Never use the working directory or a caller-provided PATH for utilities.
     PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+    init_color
+    if [ -n "$mode" ]; then run_remote "$mode" "$input" "$use_sudo"; return $?; fi
+    if [ "$use_sudo" -ne 0 ]; then printf '%s\n' '--sudo requires --host or --fleet.' >&2; return 64; fi
     if [ "$(uname -s)" != Linux ]; then printf 'Combotux requires Linux.\n' >&2; return 2; fi
     local tool
     for tool in awk cat date find head readlink sed stat tr; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Missing required utility: %s\n' "$tool" >&2; return 2; }
     done
     stat -c %Y / >/dev/null 2>&1 || { printf 'GNU-compatible stat required.\n' >&2; return 2; }
-    if [ "$COLOR" = always ] || { [ "$COLOR" = auto ] && [ -t 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-dumb}" != dumb ]; }; then
-        RED=$'\033[31m'; YELLOW=$'\033[33m'; CYAN=$'\033[36m'; RESET=$'\033[0m'
-    fi
     NOW=$(date +%s)
-    SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+    SELF=
+    [ ! -f "${BASH_SOURCE[0]}" ] || SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
     trap 'printf "\nScan interrupted; results incomplete.\n" >&2; exit 2' INT TERM
     printf 'Combotux %s — read-only Linux triage\n' "$VERSION"
     safe_line "Recent window: $RECENT_DAYS days; timestamps are Unix seconds."
@@ -434,4 +534,4 @@ main() {
     return 0
 }
 
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; exit $?; fi
+if [ "${BASH_SOURCE[0]}" = "$0" ] || [ -z "${BASH_SOURCE[0]}" ]; then main "$@"; exit $?; fi

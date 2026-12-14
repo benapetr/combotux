@@ -259,9 +259,135 @@ scan_binaries() { :; }
     def test_cli_help_version_and_usage_errors(self):
         for args, code in ((["--help"], 0), (["--version"], 0), (["--days", "0"], 64),
                            (["--days", "99999999999999999"], 64), (["--days", "01"], 64),
-                           (["--days"], 64), (["--color", "bad"], 64), (["--bad"], 64)):
+                           (["--days"], 64), (["--color", "bad"], 64), (["--bad"], 64),
+                           (["-h"], 64), (["--host", ""], 64), (["--fleet"], 64),
+                           (["--sudo"], 64), (["-h", "one", "-f", "hosts"], 64)):
             result = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True)
             self.assertEqual(result.returncode, code, (args, result.stderr))
+
+    def test_single_host_streams_exact_script_and_options(self):
+        out = self.run_scan('main -h root@server.example --days 14 --deep --no-color; echo "status=$?"', r'''
+ssh() {
+    printf 'arg=<%s>\n' "$@"
+    cat > "$ROOT/payload"
+    return 21
+}
+''')
+        self.assertIn("arg=<root@server.example>", out)
+        self.assertIn("arg=<bash -c ", out)
+        self.assertIn("combotux --days 14 --color never --deep>", out)
+        for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=10", "-T"):
+            self.assertIn(f"arg=<{option}>", out)
+        self.assertIn("server.example: findings present (scan exit=1)", out)
+        self.assertIn("status=1", out)
+        self.assertEqual((self.root / "payload").read_bytes(), SCRIPT.read_bytes())
+
+    def test_fleet_parsing_continues_after_failures(self):
+        self.file("hosts", "# comment\r\n\n  clean.example \r\nfindings.example\nincomplete.example\nfail.example\nlast.example")
+        out = self.run_scan('main --fleet "$ROOT/hosts" --no-color; echo "status=$?"', r'''
+ssh() {
+    cat > /dev/null
+    while [ "$1" != -- ]; do shift; done
+    shift
+    case $1 in
+        clean.example|last.example) return 20 ;;
+        findings.example) return 21 ;;
+        incomplete.example) return 22 ;;
+        fail.example) return 255 ;;
+        *) echo "BAD POSITION: $*"; return 99 ;;
+    esac
+}
+''')
+        self.assertIn("Hosts: 5; without findings=2 findings=1 incomplete=1 failed=1", out)
+        self.assertIn("last.example: completed without findings", out)
+        self.assertIn("fail.example: SSH connection/authentication failure", out)
+        self.assertIn("status=2", out)
+
+    def test_fleet_validated_before_any_ssh(self):
+        self.file("hosts", "valid.example\nbad;touch-something\n")
+        out = self.run_scan('main -f "$ROOT/hosts" 2>/dev/null; echo "status=$?"',
+                            'ssh() { echo MUST_NOT_CONNECT; }')
+        self.assertIn("status=64", out)
+        self.assertNotIn("MUST_NOT_CONNECT", out)
+
+    def test_invalid_targets_are_rejected(self):
+        out = self.run_scan(r'''
+for host in '-oProxyCommand=bad' 'x;id' 'x$(id)' 'x/y' 'a@b@c' '@host' 'user@-host' 'a b' ''; do
+    if valid_target "$host"; then echo "WRONGLY ACCEPTED: $host"; fi
+done
+for host in example.org root@example.org ssh-alias 192.0.2.1 ::1 root@2001:db8::1; do
+    valid_target "$host" || echo "WRONGLY REJECTED: $host"
+done
+''')
+        self.assertEqual(out, "")
+
+    def test_empty_and_missing_fleet_file(self):
+        self.file("hosts", "# only comments\n \n")
+        out = self.run_scan('main -f "$ROOT/hosts" 2>/dev/null; echo "empty=$?"; '
+                            'main -f "$ROOT/missing" 2>/dev/null; echo "missing=$?"',
+                            'ssh() { echo MUST_NOT_CONNECT; }')
+        self.assertIn("empty=64", out)
+        self.assertIn("missing=64", out)
+        self.assertNotIn("MUST_NOT_CONNECT", out)
+
+    def test_remote_sudo_and_forced_color(self):
+        out = self.run_scan('main --host admin@server --sudo --color always; echo "status=$?"', r'''
+ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
+''')
+        self.assertIn("arg=<sudo -n bash -c ", out)
+        self.assertIn("combotux --days 7 --color always>", out)
+        self.assertIn("status=0", out)
+
+    def test_remote_command_failure_is_incomplete_overall(self):
+        out = self.run_scan('main -h server --no-color; echo "status=$?"',
+                            'ssh() { cat > /dev/null; return 127; }')
+        self.assertIn("remote command or transport failure (transport exit=127)", out)
+        self.assertIn("status=2", out)
+
+    def test_remote_incomplete_scan_status(self):
+        out = self.run_scan('main -h server --no-color; echo "status=$?"',
+                            'ssh() { cat > /dev/null; return 22; }')
+        self.assertIn("server: incomplete scan (scan exit=2)", out)
+        self.assertIn("status=2", out)
+
+    def test_streamed_script_entrypoint_runs(self):
+        # Plain bash -s remains usable in addition to the SSH wrapper.
+        result = subprocess.run([BASH, "-s", "--", "--version"], input=SCRIPT.read_bytes(), capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Combotux 0.2.0", result.stdout)
+
+    def test_mock_ssh_executes_streamed_payload(self):
+        out = self.run_scan('main -h server --no-color; echo "status=$?"', r'''
+ssh() {
+    while [ "$1" != -- ]; do shift; done
+    shift 2
+    "$BASH" -c "$1 --version"
+}
+''')
+        self.assertIn("Combotux 0.2.0", out)
+        self.assertIn("status=0", out)
+
+    def test_sudo_failure_not_misclassified_as_findings(self):
+        out = self.run_scan('main -h admin@server --sudo --no-color; echo "status=$?"',
+                            'ssh() { cat > /dev/null; return 1; }')
+        self.assertIn("remote command or transport failure (transport exit=1)", out)
+        self.assertNotIn("findings present", out)
+        self.assertIn("status=2", out)
+
+    def test_real_remote_wrapper_preserves_scanner_results(self):
+        # Replace main only inside the mock's stdin stream, then execute the
+        # real remote shell command. No Linux scan or SSH connection is made.
+        for code in (0, 1, 2):
+            prelude = r'''
+ssh() {
+    while [ "$1" != -- ]; do shift; done
+    shift 2
+    { cat; printf '\nmain() { return %s; }\n' "$TEST_SCAN_STATUS"; } | "$BASH" -c "$1"
+}
+'''
+            out = self.run_scan(f'TEST_SCAN_STATUS={code}; main -h server --no-color; echo "status=$?"', prelude)
+            self.assertIn(f"scan exit={code}", out)
+            self.assertIn(f"status={code}", out)
 
 
 if __name__ == "__main__":
