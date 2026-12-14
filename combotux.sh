@@ -2,7 +2,7 @@
 # Combotux: read-only Linux compromise triage. Bash 3.2+; no cleanup.
 # No set -e: inaccessible files and disappearing processes are normal here.
 
-VERSION=0.3.0
+VERSION=0.4.0
 ROOT=
 PROC=/proc
 RECENT_DAYS=7
@@ -19,6 +19,10 @@ UNITS=0
 SOCKETS=0
 SSH_CONFIGS=0
 STAGING_FILES=0
+AUTH_LIMIT=200
+AUTH_EVENTS=0
+AUTH_SOURCES=0
+SSH_WORKER=0
 USERS_LOADED=0
 USER_NAMES=()
 USER_HOMES=()
@@ -27,10 +31,10 @@ NOW=0
 RED= YELLOW= CYAN= RESET=
 
 usage() {
-    cat <<'EOF'
-Combotux — read-only Linux compromise triage
+    printf '%s\n' 'Combotux — read-only Linux compromise triage
 Usage: bash combotux.sh [options]
-  --days N          Recent-file window in days (default: 7; 1–3650)
+  --days N          Recent-file/auth window in days (default: 7; 1–3650)
+  --auth-limit N    Maximum displayed auth events and rows per summary (200)
   --deep            Also inspect executable regular files throughout /usr
   --color MODE      auto (default), always, never; NO_COLOR disables auto color
   --no-color        Plain output
@@ -45,8 +49,7 @@ Exit: 0 = no findings, 1 = findings, 2 = incomplete scan, 64 = usage error.
 An incomplete scan takes precedence over findings. Findings are heuristics,
 not a malware verdict. Reads may update access times or generate audit logs.
 SSH uses existing keys/config and known host keys, without interactive prompts.
-Remote scans stream this script to bash; no remote script file is installed.
-EOF
+Remote scans stream this script to bash; no remote script file is installed.'
 }
 
 safe_line() {
@@ -583,7 +586,7 @@ inspect_ssh_config() {
                 # No matches is valid OpenSSH behavior, and is not a scan gap.
                 ;;
         esac
-    done <<< "$records"
+    done < <(printf '%s\n' "$records")
     unset 'SSH_STACK[depth]'
 }
 
@@ -901,6 +904,296 @@ scan_binaries() {
     safe_line "Executable files inspected: $FILES"
 }
 
+# Normalized authentication records use a fixed, escaped field format. Commands
+# and raw log messages are deliberately never included. No awk system() calls.
+auth_parse() {
+    local mode=$1 source=$2 anchor=$3 offset=$4
+    awk -v mode="$mode" -v source="$source" -v anchor="$anchor" -v offset="$offset" \
+        -v now="$NOW" -v days="$RECENT_DAYS" '
+    function clean(s) {gsub(/[|[:cntrl:]]/,"?",s); return substr(s,1,512)}
+    function trim(s) {sub(/^[[:space:]]+/,"",s); sub(/[[:space:]]+$/,"",s); return s}
+    function leap(y) {return y%4==0 && (y%100!=0 || y%400==0)}
+    function epoch(y,m,d,h,mi,s,zone, i,n) {
+        if(y<1970 || y>2200 || m<1 || m>12 || d<1 || d>md[m]+(m==2 && leap(y)) || h>23 || mi>59 || s>60) return -1
+        n=365*(y-1970)+int((y-1)/4)-492-int((y-1)/100)+19+int((y-1)/400)-4
+        for(i=1;i<m;i++) n+=md[i]+(i==2 && leap(y))
+        return (n+d-1)*86400+h*3600+mi*60+s-zone
+    }
+    function year(t, y) {if(t<0 || t>=7258118400) return 1970; y=1970+int(t/31556952); while(epoch(y+1,1,1,0,0,0,0)<=t) y++; while(epoch(y,1,1,0,0,0,0)>t) y--; return y}
+    function timestamp(s, a,y,m,z,t,rest,sign) {
+        quality="explicit"
+        if(s ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ]/) {
+            if(substr(s,12,8) !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return -1
+            y=substr(s,1,4)+0; m=substr(s,6,2)+0
+            rest=substr(s,20); sub(/^[.,][0-9]+/,"",rest); z=0
+            if(rest ~ /^[+-][0-9][0-9]:?[0-9][0-9]$/) {
+                sign=(substr(rest,1,1)=="-"?-1:1); gsub(/:/,"",rest)
+                if(substr(rest,2,2)+0>23 || substr(rest,4,2)+0>59) return -1
+                z=sign*(substr(rest,2,2)*3600+substr(rest,4,2)*60)
+            } else if(rest=="") {quality="timezone-inferred"; z=offset}
+            else if(rest!="Z" && rest!="z") return -1
+            return epoch(y,m,substr(s,9,2)+0,substr(s,12,2)+0,substr(s,15,2)+0,substr(s,18,2)+0,z)
+        }
+        split(s,a,/[[:space:]]+/)
+        # Old utmpdump uses ctime; RFC3164 logs omit the year entirely.
+        if(a[1] in months) {if(a[3] !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return -1; m=months[a[1]]; split(a[3],clock,":"); y=year(anchor); quality="year/timezone-inferred"; z=offset
+            t=epoch(y,m,a[2]+0,clock[1]+0,clock[2]+0,clock[3]+0,z)
+            if(t>anchor+86400) t=epoch(y-1,m,a[2]+0,clock[1]+0,clock[2]+0,clock[3]+0,z)
+            return t
+        }
+        if(a[2] in months) {if(a[4] !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return -1; split(a[4],clock,":"); return epoch(a[5]+0,months[a[2]],a[3]+0,clock[1]+0,clock[2]+0,clock[3]+0,0)}
+        return -1
+    }
+    function emit(t,k,u,ip,fp,method,pid,tty,host, q) {
+        if(t<0) {bad++; return}
+        if(t>now+300) {future++; return}
+        if(t<now-days*86400) return
+        q=(quality==""?"explicit":quality)
+        printf "%.0f|%s|%s|%s|%s|%s|%s|%s|%s:%d|%s|%s\n", t,k,clean(u==""?"?":u),clean(ip==""?"-":ip),clean(fp==""?"-":fp),clean(method==""?"-":method),clean(pid==""?"-":pid),clean(tty==""?"-":tty),clean(source),NR,q,clean(host)
+    }
+    BEGIN {
+        split("31 28 31 30 31 30 31 31 30 31 30 31",md," ")
+        split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",mon," "); for(i=1;i<=12;i++) months[mon[i]]=i
+    }
+    mode=="wtmp" || mode=="btmp" {
+        n=0; rest=$0
+        while(match(rest,/\[[^]]*\]/)) {v[++n]=trim(substr(rest,RSTART+1,RLENGTH-2)); rest=substr(rest,RSTART+RLENGTH)}
+        if(n!=8) {if($0!="") bad++; next}
+        if(v[1]!=7 && v[1]!=8 && mode!="btmp") next
+        if(mode=="btmp" && v[1]!=6 && v[1]!=7) next
+        t=timestamp(v[8]); ip=v[7]
+        if(ip=="0.0.0.0" || ip=="::" || ip=="") ip=v[6]
+        kind=(mode=="btmp"?"BTMP_FAILURE":(v[1]==7?"WTMP_LOGIN":"WTMP_LOGOUT"))
+        emit(t,kind,v[4],ip,"","database",v[2]+0,v[5],"local-database"); next
+    }
+    mode=="text" {
+        # Recognize the program, not just a message substring from any service.
+        app=""; pid=""; host=""; pos=0; ts=""
+        for(i=1;i<=NF;i++) if($i ~ /^(sshd(-session|-auth)?|sudo|su|login)(\[[0-9]+\])?:?$/) {
+            app=$i; pos=i; host=$(i-1)
+            if(app ~ /\[/) {pid=app; sub(/^[^[]*\[/,"",pid); sub(/\].*$/,"",pid)}
+            sub(/[:\[].*$/,"",app); break
+        }
+        if(!pos) next
+        if($1 ~ /^<[0-9]+>1$/) {
+            ts=$2; host=$3; app=$4; pid=($5=="-"?"":$5); pos=7
+            if($7!="-") {while(pos<=NF && $pos !~ /\]$/) pos++; if(pos>NF) {bad++; next}}
+        }
+        msg=""; for(i=pos+1;i<=NF;i++) msg=msg (i==pos+1?"":" ") $i
+        kind=""; u=""; ip=""; fp=""; method=""; tty=""
+        n=split(msg,a,/[[:space:]]+/)
+        if(app ~ /^sshd/ && (a[1]=="Accepted" || a[1]=="Failed")) {
+            kind=(a[1]=="Accepted"?"SSH_ACCEPT":"SSH_FAILURE"); method=a[2]
+            for(i=3;i<=n;i++) {
+                if(a[i]=="for") {j=i+1; if(a[j]=="invalid" && a[j+1]=="user") j+=2; u=a[j]}
+                if(a[i]=="from") ip=a[i+1]
+                if(a[i] ~ /^SHA256:[A-Za-z0-9+\/_=-]+$/ || a[i] ~ /^MD5:[[:xdigit:]:]+$/) {if(fp=="") fp=a[i]}
+                if(length(a[i])==47 && a[i] ~ /^[[:xdigit:]][[:xdigit:]](:[[:xdigit:]][[:xdigit:]])+$/ && fp=="") fp="MD5:" a[i]
+            }
+        } else if(app ~ /^sshd/ && a[1]=="Invalid" && a[2]=="user") {
+            kind="SSH_INVALID"; u=a[3]; if(a[4]=="from") ip=a[5]
+        } else if(msg ~ /session (opened|closed) for user /) {
+            kind=(msg ~ /session opened/?"SESSION_OPEN":"SESSION_CLOSE"); method=app
+            for(i=1;i<n;i++) if(a[i]=="user") {u=a[i+1]; sub(/\(.*/,"",u); break}
+        } else if(msg ~ /authentication failure/) {
+            kind="PAM_FAILURE"; method=app
+            for(i=1;i<=n;i++) {if(a[i] ~ /^user=/) u=substr(a[i],6); if(a[i] ~ /^rhost=/) ip=substr(a[i],7); if(a[i] ~ /^tty=/) tty=substr(a[i],5)}
+        } else if(app=="sudo" && msg ~ /COMMAND=/) {
+            kind="SUDO"; u=a[1]; method="sudo"
+            for(i=1;i<=n;i++) {if(a[i] ~ /^TTY=/) tty=substr(a[i],5); if(a[i] ~ /^USER=/) method="sudo->" substr(a[i],6)}
+        }
+        if(kind=="") next
+        if(ts!="") t=timestamp(ts)
+        else if($1 ~ /^[0-9][0-9][0-9][0-9]-/) t=timestamp($1)
+        else t=timestamp($1 " " $2 " " $3)
+        emit(t,kind,u,ip,fp,method,pid,tty,host)
+    }
+    END {
+        if(bad) print "-1|GAP|" clean(source) ": " bad " unparsed authentication records/timestamps"
+        if(future) print "-1|GAP|" clean(source) ": " future " future-dated authentication records excluded"
+    }'
+}
+
+auth_stream() {
+    case $1 in
+        *.gz) command -v gzip >/dev/null 2>&1 || return 127; gzip -cd -- "$1" 2>/dev/null ;;
+        *) cat -- "$1" 2>/dev/null ;;
+    esac
+}
+
+auth_lastlog() {
+    local file=$1 label=$2 uid name unused bytes=4 size=292 endian word arch
+    arch=$(uname -m)
+    case $arch in
+        x86_64|i?86) ;;
+        aarch64|aarch64_be) bytes=8; size=296 ;;
+        *) printf '%s\n' "-1|GAP|$label: unsupported native lastlog layout ($arch)"; return ;;
+    esac
+    word=$(printf '\001\000' | od -An -tu2 | tr -d '[:space:]')
+    case $word in 1) endian=little ;; 256) endian=big ;; *) return 1 ;; esac
+    [ -r "$ROOT/etc/passwd" ] || return 1
+    (
+        set -o pipefail
+        if [[ $file == *.gz ]]; then
+            # Compressed sparse files cannot be seeked. Bound expanded input;
+            # gzip SIGPIPE or a partial record records incomplete coverage.
+            auth_stream "$file" | head -c 67108864 | od -An -v -tu1
+        else
+            while IFS=: read -r name unused uid unused unused unused unused; do
+                [[ $uid =~ ^[0-9]+$ ]] && [ "${#uid}" -le 10 ] || continue
+                printf 'USER %s\n' "$uid"
+                dd if="$file" bs="$size" skip="$((10#$uid))" count=1 2>/dev/null | od -An -v -tu1 || exit 1
+            done < "$ROOT/etc/passwd"
+        fi
+    ) | awk -v width="$bytes" -v size="$size" -v endian="$endian" -v source="$label" \
+        -v passwd="$ROOT/etc/passwd" -v now="$NOW" -v days="$RECENT_DAYS" '
+        function clean(s) {gsub(/[|[:cntrl:]]/,"?",s); return s}
+        function text(start,len, s,i,b) {s=""; for(i=start;i<start+len;i++) {b=record[i]; if(b==0) break; s=s (b>=32 && b<127 && b!=124?sprintf("%c",b):"?")} return s}
+        function output( t,i,peer) {
+            if(!(uid in users)) return
+            t=0
+            if(endian=="little") for(i=width;i>=1;i--) t=t*256+record[i]
+            else for(i=1;i<=width;i++) t=t*256+record[i]
+            if(t==0) return
+            if(t>now+300) {bad++; return}
+            if(t<now-days*86400) return
+            peer=text(width+33,256); if(peer=="") peer="-"
+            printf "%.0f|LASTLOG|%s|%s|-|database|-|%s|%s:uid=%d|explicit|local-database\n",t,clean(users[uid]),peer,text(width+1,32),source,uid
+        }
+        BEGIN {while((getline line < passwd)>0) {split(line,p,":"); if(p[3] ~ /^[0-9]+$/) users[p[3]+0]=p[1]} close(passwd); uid=0; n=0}
+        /^USER / {if(n) bad++; uid=$2+0; n=0; targeted=1; next}
+        {for(i=1;i<=NF;i++) {record[++n]=$i+0; if(n==size) {output(); n=0; if(!targeted) uid++}}}
+        END {if(n) bad++; if(bad) print "-1|GAP|" source ": " bad " partial or invalid lastlog records"}
+    '
+    local statuses=("${PIPESTATUS[@]}")
+    [ "${statuses[0]}" -eq 0 ] && [ "${statuses[1]}" -eq 0 ]
+}
+
+auth_collect() {
+    local file label base family mode anchor zone sign hour minute offset previous duplicate
+    local seen=() families='|'
+    for file in "$ROOT"/var/log/wtmp* "$ROOT"/var/log/btmp* "$ROOT"/var/log/lastlog* \
+        "$ROOT"/var/log/secure* "$ROOT"/var/log/auth.log*; do
+        [ -f "$file" ] || continue
+        duplicate=0
+        for previous in "${seen[@]}"; do if [ "$file" -ef "$previous" ]; then duplicate=1; break; fi; done
+        [ "$duplicate" -eq 0 ] || continue
+        seen[${#seen[@]}]=$file
+        label=$(printf '%s' "${file#"$ROOT"}" | tr '\000-\037\177-\377|\\' '?')
+        base=${file##*/}
+        case $base in wtmp*) family=wtmp; mode=wtmp ;; btmp*) family=btmp; mode=btmp ;;
+            lastlog*) family=lastlog; mode=lastlog ;; *) family=auth; mode=text ;; esac
+        families=$families$family'|'
+        printf '%s\n' "-1|SOURCE|$label"
+        if [ ! -r "$file" ]; then printf '%s\n' "-1|GAP|Cannot read $label"; continue; fi
+        case $base in *.xz|*.bz2|*.zst|*.db|*.sqlite*|lastlog2*)
+            printf '%s\n' "-1|GAP|Unsupported authentication compression/database: $label"; continue ;;
+        esac
+        anchor=$(stat -L -c %Y -- "$file" 2>/dev/null)
+        case $anchor in ''|*[!0-9]*) anchor=$NOW ;; esac
+        zone=$(date -d "@$anchor" +%z 2>/dev/null) || zone=$(date +%z)
+        offset=0
+        if [[ $zone =~ ^[+-][0-9]{4}$ ]]; then
+            sign=1; [ "${zone:0:1}" != '-' ] || sign=-1
+            hour=${zone:1:2}; minute=${zone:3:2}; offset=$((sign * (10#$hour * 3600 + 10#$minute * 60)))
+        fi
+        if [ "$mode" = lastlog ]; then
+            (set -o pipefail; auth_lastlog "$file" "$label") || printf '%s\n' "-1|GAP|Cannot fully decode $label (lastlog read, gzip or expanded-size limit)"
+        elif [ "$mode" = text ]; then
+            (set -o pipefail; auth_stream "$file" | auth_parse text "$label" "$anchor" "$offset") || printf '%s\n' "-1|GAP|Cannot fully read/decompress $label"
+        elif command -v utmpdump >/dev/null 2>&1; then
+            (set -o pipefail; auth_stream "$file" | TZ=UTC utmpdump 2>/dev/null | auth_parse "$mode" "$label" "$anchor" 0) || printf '%s\n' "-1|GAP|Cannot fully decode $label with utmpdump/gzip"
+        else printf '%s\n' "-1|GAP|utmpdump unavailable; cannot decode $label"; fi
+    done
+    for family in wtmp btmp lastlog auth; do
+        case $families in *"|$family|"*) ;; *) printf '%s\n' "-1|GAP|No $family authentication source found (may be disabled or journal/database-only)" ;; esac
+    done
+}
+
+auth_sort_records() {
+    # Stable bottom-up merge sort, using awk arrays only. External sort may
+    # spill to disk even when no output file is requested.
+    awk -F'|' '
+    {line[++n]=$0; stamp[n]=$1+0; order[n]=n}
+    END {
+        for(width=1;width<n;width*=2) {
+            for(start=1;start<=n;start+=2*width) {
+                middle=start+width; end=start+2*width
+                if(middle>n+1) middle=n+1
+                if(end>n+1) end=n+1
+                left=start; right=middle
+                for(out=start;out<end;out++) {
+                    if(left<middle && (right>=end || stamp[order[left]]<=stamp[order[right]])) merged[out]=order[left++]
+                    else merged[out]=order[right++]
+                }
+            }
+            for(i=1;i<=n;i++) order[i]=merged[i]
+        }
+        for(i=1;i<=n;i++) print line[order[i]]
+    }'
+}
+
+scan_login_auth() {
+    section 'Recent logins and authentication correlation'
+    local kind message event_epoch human
+    while IFS='|' read -r kind message; do
+        case $kind in
+            GAP) gap "$message" ;;
+            SOURCE) AUTH_SOURCES=$((AUTH_SOURCES + 1)); safe_line "Auth source: $message" ;;
+            EVENT)
+                event_epoch=${message#epoch=}; event_epoch=${event_epoch%% *}
+                human=$(date -u -d "@$event_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)
+                finding INFO AUTH_EVENT "$message utc=${human:-unavailable}" ;;
+            CORRELATION) finding INFO AUTH_CORRELATION "$message" ;;
+            KEY) finding INFO AUTH_KEY "$message" ;;
+            TOTAL) AUTH_EVENTS=$message ;;
+            NOTE) safe_line "$message" ;;
+        esac
+    done < <(
+        set -o pipefail
+        auth_collect | auth_sort_records | awk -F'|' -v limit="$AUTH_LIMIT" '
+        $1==-1 {print $2 "|" $3; next}
+        NF>=11 {
+            # Only identical normalized evidence is deduplicated across copies.
+            # Database and auth-log records stay distinct observations.
+            signature=$1 FS $2 FS $3 FS $4 FS $5 FS $6 FS $7 FS $8 FS $11
+            location=$9; sub(/:[0-9]+$/,"",location)
+            if(signature in seen && seen[signature]!=location) {duplicates++; next}
+            seen[signature]=location
+            t=$1; k=$2; user=$3; ip=$4; fp=$5; method=$6; pid=$7; tty=$8
+            pkey=$11 FS pid
+            if(k=="SSH_ACCEPT" && pid!="-") {pu[pkey]=user; pi[pkey]=ip; pt[pkey]=t}
+            if((k=="SESSION_OPEN" || k=="SESSION_CLOSE") && method ~ /^sshd/ && pid!="-" && pu[pkey]==user && t>=pt[pkey] && t-pt[pkey]<=86400) ip=pi[pkey] "(PID-correlated)"
+            total++; ring[(total-1)%limit]="epoch=" t " event=" k " user=" user " peer=" ip " method=" method " fingerprint=" fp " pid=" pid " tty=" tty " host=" $11 " source=" $9 " time=" $10
+            if(k=="SSH_ACCEPT" || k=="SSH_FAILURE" || k=="PAM_FAILURE" || k=="WTMP_LOGIN" || k=="BTMP_FAILURE" || k=="LASTLOG") {
+                group=user FS $4
+                if(!(group in groups)) order[++ng]=group
+                groups[group]=1; count[group FS k]++; gu[group]=user; gi[group]=$4
+                if(!(group in first)) first[group]=t; latest[group]=t
+            }
+            if(fp!="-") {
+                if(!(fp in keys)) keyorder[++nk]=fp
+                keys[fp]++; if(!keyusers[fp FS user]++) {ku[fp]++; if(ku[fp]<=10) users[fp]=users[fp] (users[fp]==""?"":",") user}
+                if(!keyips[fp FS ip]++) {ki[fp]++; if(ki[fp]<=10) ips[fp]=ips[fp] (ips[fp]==""?"":",") ip}
+            }
+        }
+        END {
+            start=(total>limit?total-limit:0)
+            # Display newest first; summaries still cover all parsed recent data.
+            for(i=total-1;i>=start;i--) print "EVENT|" ring[i%limit]
+            for(i=1;i<=ng && i<=limit;i++) {
+                g=order[i]
+                print "CORRELATION|user=" gu[g] " peer=" gi[g] " ssh_accepted=" count[g FS "SSH_ACCEPT"]+0 " ssh_failed=" count[g FS "SSH_FAILURE"]+0 " pam_failed=" count[g FS "PAM_FAILURE"]+0 " wtmp_logins=" count[g FS "WTMP_LOGIN"]+0 " btmp_failures=" count[g FS "BTMP_FAILURE"]+0 " lastlog_records=" count[g FS "LASTLOG"]+0 " first_epoch=" first[g] " latest_epoch=" latest[g]
+            }
+            for(i=1;i<=nk && i<=limit;i++) {f=keyorder[i]; print "KEY|fingerprint=" f " observations=" keys[f] " users=" users[f] " user_count=" ku[f] " peers=" ips[f] " peer_count=" ki[f] " (lists capped at 10)"}
+            print "TOTAL|" total
+            print "NOTE|Recent authentication observations: " total "; duplicate observations suppressed: " duplicates+0 "; groups=" ng+0 "; fingerprints=" nk+0
+            if(total>limit || ng>limit || nk>limit) print "NOTE|Auth display capped at " limit " events/rows per summary; totals cover all parsed recent records. Use --auth-limit to show more."
+        }' || printf 'GAP|Authentication correlation pipeline failed; results may be incomplete.\n'
+    )
+    safe_line 'Auth timestamps are Unix seconds; yearless syslog times use an inferred year/timezone. Correlation is evidence, not proof of compromise.'
+}
+
 valid_target() {
     local host=$1 user
     case $host in
@@ -918,10 +1211,17 @@ init_color() {
     fi
 }
 
+ssh_supports_update_host_keys() {
+    # -V exits before connecting or loading user config. Parse the option first;
+    # old clients without this feature reject it and cannot update host keys.
+    ssh -F /dev/null -o UpdateHostKeys=no -V </dev/null >/dev/null 2>&1
+}
+
 run_remote() {
     local mode=$1 input=$2 use_sudo=$3 source=${BASH_SOURCE[0]} host line
     local hosts=() codes=() command color=never rc result i
     local clean=0 findings=0 incomplete=0 failed=0 overall=0
+    local ssh_options=()
     command -v ssh >/dev/null 2>&1 || { printf 'Missing required utility: ssh\n' >&2; return 2; }
     if [ ! -f "$source" ] || [ ! -r "$source" ]; then
         printf 'SSH mode requires running a readable local script file.\n' >&2
@@ -946,23 +1246,26 @@ run_remote() {
     for host in "${hosts[@]}"; do
         valid_target "$host" || { safe_line "Invalid SSH target: $host" >&2; return 64; }
     done
+    if ssh_supports_update_host_keys; then ssh_options=(-o UpdateHostKeys=no); fi
     # Resolve auto color on the controller; remote stdout has no terminal.
     [ -z "$RED" ] || color=always
     # Only validated numeric/enumerated values enter this remote shell command.
     # Targets are passed separately to ssh, never interpolated into shell code.
     # Reserve 20/21/22 for completed scanner invocations. In particular, sudo's
     # exit 1 must not be mistaken for a scan that successfully found issues.
-    command='bash -c '\''source /dev/stdin || exit 70
-main "$@"
-rc=$?
-case $rc in 0|1|2) exit $((20 + rc));; *) exit 70;; esac'\'' combotux'
-    command="$command --days $RECENT_DAYS --color $color"
+    # bash -s also handles large scripts on older Bash versions where sourcing
+    # a pipe can stop after a short read. Worker exit mapping is in our footer.
+    command="bash -s -- --ssh-worker --days $RECENT_DAYS --color $color"
+    [ "$AUTH_LIMIT" -eq 200 ] || command="$command --auth-limit $AUTH_LIMIT"
     [ "$DEEP" -eq 0 ] || command="$command --deep"
     [ "$use_sudo" -eq 0 ] || command="sudo -n $command"
     trap 'printf "\nSSH scan interrupted; results incomplete.\n" >&2; exit 2' INT TERM
     for host in "${hosts[@]}"; do
         section "SSH host: $host"
-        ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        ssh -T -a -x -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o CheckHostIP=no -o ControlMaster=no -o ControlPath=none \
+            -o ClearAllForwardings=yes -o PermitLocalCommand=no -o Tunnel=no \
+            "${ssh_options[@]}" \
             -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             -- "$host" "$command" < "$source"
         rc=$?; codes[${#codes[@]}]=$rc
@@ -1002,6 +1305,11 @@ main() {
                 case $option in -h|--host) mode=host ;; *) mode=fleet ;; esac
                 input=$1; shift ;;
             --sudo) use_sudo=1 ;;
+            --auth-limit)
+                [ "$#" -gt 0 ] || { usage >&2; return 64; }
+                case $1 in ''|*[!0-9]*|0*) printf 'Invalid --auth-limit value\n' >&2; return 64 ;; esac
+                [ "${#1}" -le 5 ] && [ "$1" -le 10000 ] || { printf 'Invalid --auth-limit value\n' >&2; return 64; }
+                AUTH_LIMIT=$1; shift ;;
             --days)
                 [ "$#" -gt 0 ] || { usage >&2; return 64; }
                 case $1 in ''|*[!0-9]*|0*) printf 'Invalid --days value\n' >&2; return 64 ;; esac
@@ -1024,7 +1332,7 @@ main() {
     if [ "$use_sudo" -ne 0 ]; then printf '%s\n' '--sudo requires --host or --fleet.' >&2; return 64; fi
     if [ "$(uname -s)" != Linux ]; then printf 'Combotux requires Linux.\n' >&2; return 2; fi
     local tool
-    for tool in awk cat date find head od readlink sed stat tr; do
+    for tool in awk cat date dd find head od readlink sed stat tr; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Missing required utility: %s\n' "$tool" >&2; return 2; }
     done
     stat -c %Y / >/dev/null 2>&1 || { printf 'GNU-compatible stat required.\n' >&2; return 2; }
@@ -1040,13 +1348,14 @@ main() {
     if [ -d "$PROC/1" ]; then scan_processes; else gap 'procfs unavailable; process checks skipped.'; fi
     scan_network
     scan_ssh_configs
+    scan_login_auth
     scan_units
     scan_persistence
     scan_staging_files
     scan_binaries
     section 'Summary'
     safe_line "Findings: $FINDINGS (HIGH=$HIGH REVIEW=$REVIEW INFO=$INFO); coverage gaps: $GAPS"
-    safe_line "Inspected: $PROCESSES processes, $SOCKETS socket records, $SSH_CONFIGS SSH configs, $UNITS systemd entries, $STAGING_FILES staging/home files, $FILES executable files."
+    safe_line "Inspected: $PROCESSES processes, $SOCKETS socket records, $SSH_CONFIGS SSH configs, $AUTH_SOURCES auth sources ($AUTH_EVENTS recent observations), $UNITS systemd entries, $STAGING_FILES staging/home files, $FILES executable files."
     safe_line 'No cleanup performed. Correlate findings with deployment history, logs and trusted evidence.'
     safe_line 'A live host can hide evidence; no findings does not establish that the host is clean.'
     [ "$GAPS" -eq 0 ] || return 2
@@ -1054,4 +1363,13 @@ main() {
     return 0
 }
 
-if [ "${BASH_SOURCE[0]}" = "$0" ] || [ -z "${BASH_SOURCE[0]}" ]; then main "$@"; exit $?; fi
+# Execute entry point (also when streamed through SSH stdin).
+if [ "${BASH_SOURCE[0]}" = "$0" ] || [ -z "${BASH_SOURCE[0]}" ]; then
+    if [ "${1:-}" = --ssh-worker ]; then SSH_WORKER=1; shift; fi
+    main "$@"
+    result=$?
+    if [ "$SSH_WORKER" -eq 1 ]; then
+        case $result in 0|1|2) exit "$((20 + result))" ;; *) exit 70 ;; esac
+    fi
+    exit "$result"
+fi

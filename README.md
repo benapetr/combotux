@@ -6,6 +6,19 @@ It does not kill processes, delete files, disable services, install packages,
 or perform automatic cleanup. It scans the local machine by default and can
 optionally scan specified hosts over SSH.
 
+**Unless explicitly instructed otherwise, Combotux performs read-only checks.
+It does not change system configuration, services, other processes, or scanned
+file contents, and it leaves no persistent scan data on disk.** Reports are sent
+to stdout/stderr; saving a report through shell redirection is an explicit choice.
+Combotux creates no report files, caches, downloaded payloads, or installed agents.
+
+This describes Combotux's own actions, not a guarantee of zero changes anywhere
+on a live system. Reads can update access times, and the OS, audit system,
+SSH/sudo, configured helpers, or package-query libraries can record activity or
+maintain their own bookkeeping. Those effects cannot be ruled out by a shell
+scanner. A scan is therefore not guaranteed to leave no forensic traces or to
+leave the underlying disk byte-for-byte unchanged.
+
 ```sh
 sudo bash ./combotux.sh
 sudo bash ./combotux.sh --days 14 --deep
@@ -49,6 +62,10 @@ hosts. Configure nonstandard ports with `Port` in `~/.ssh/config`; do not append
 `:port` to a destination. Authentication is noninteractive, so set up SSH keys or
 an agent first. Host keys must already be trusted in your known-hosts files.
 Combotux does not disable host-key verification or automatically accept new keys.
+It disables host-key/IP-entry updates, SSH control-master sockets, configured
+LocalCommand execution, and optional forwarding on its direct SSH connection.
+Older clients without UpdateHostKeys support omit that unsupported option.
+Configured proxy/jump and authentication helpers can have their own side effects.
 The connection timeout is 10 seconds, with server keepalives for dead connections;
 there is no overall timeout for a running scan.
 
@@ -104,6 +121,7 @@ also count as coverage gaps. All findings are still printed in an incomplete sca
 | SSH processes | Tunnel, proxy and agent-forwarding options, with values redacted |
 | SSH configuration | Client forwarding/proxy directives and server authentication, Match, root-login and gateway directives, including statically followed Include files |
 | Staged files | Hidden paths, ELF magic, shebangs and any execute bit throughout temporary directories and local homes; unexpected SSH filenames and unpaired keys |
+| Login/auth history | Recent wtmp/btmp/lastlog records and plain/gzip auth-log rotations; users, source peers, fingerprints, sessions and user/IP summaries |
 | Systemd | System and user units, timers, drop-ins, enablement links, transient/generated units, generators, and standard per-user unit directories from local passwd homes |
 | Unit provenance | RPM/dpkg ownership, recent timestamps, timer presence, suspicious link targets and configuration references |
 | Other persistence | Cron and at spools, SysV init scripts, Upstart jobs, rc.local, inittab, shell startup files, SSH rc files and loader configuration |
@@ -136,6 +154,83 @@ Persistence content is scanned as text, with a 256 KiB limit per file; truncatio
 is reported as a coverage gap. No configuration is sourced and no discovered
 executable is run. Masked systemd links to `/dev/null` are recognized. Timer
 presence is reported without assuming the timer is enabled or active.
+
+## Login and authentication history
+
+Every scan inventories `/var/log/wtmp*`, `btmp*`, `lastlog*`, `secure*`, and
+`auth.log*`, including numbered/date rotations and `.gz` files. The recent window
+is controlled by `--days` (seven days by default). Reports show newest observations
+first, with UTC timestamps, epoch seconds, users, recorded source IPs/hostnames,
+SSH authentication methods and key fingerprints, PIDs, terminals, and source
+file/line or lastlog UID. Fields absent from the source remain unknown; no DNS
+lookups are performed.
+
+```sh
+sudo bash ./combotux.sh --days 14 --auth-limit 500
+bash ./combotux.sh --fleet hosts.txt --sudo --days 3 --auth-limit 100
+```
+
+`--auth-limit` accepts 1–10000 and defaults to 200 displayed events and rows in
+each summary. All parsed recent observations still contribute to totals and
+correlation when display is capped. INFO findings are evidence for review, not
+an automatic assessment that a successful or failed login was malicious.
+
+`AUTH_EVENT` includes recognized SSH successes, failures and invalid-user
+attempts; PAM authentication failures and opened/closed sessions; sudo activity;
+wtmp logins/logouts; btmp failures; and lastlog entries. SHA256 fingerprints and
+modern/legacy MD5 formats are extracted when actually present. Command strings,
+sudo command arguments, raw log messages, and public/private key contents are
+not printed. Not every authentication message carries a fingerprint.
+
+`AUTH_CORRELATION` groups literal user/source-peer observations, keeping SSH-log
+success/failure, PAM failure, wtmp login, btmp failure and lastlog counts separate.
+They are overlapping evidence sources, **not counts of distinct login attempts**.
+Identical observations in different source files are suppressed as duplicate
+evidence; repeated records within one file are retained. The source hostname is
+shown on individual observations, which also helps with forwarded logs.
+
+SSHD session messages can inherit a peer from a preceding accepted event with
+the same logged hostname, PID and user within 24 hours; inherited peers are
+labeled `PID-correlated`. This is a bounded heuristic, not a definitive session
+identifier. PID reuse, missing rotations and longer sessions can prevent or
+confuse correlation. `AUTH_KEY` summarizes fingerprint observations across users
+and peers, listing up to ten of each plus counts. Shared automation keys can
+legitimately appear under multiple users.
+
+The parser recognizes common RFC3339/ISO timestamps, RFC3164 yearless syslog,
+RFC5424 headers, and old/new `utmpdump` timestamps. Yearless records infer the
+year from file mtime with rollover handling and use the target timezone offset
+at that mtime. Inference is labeled in the report; copied/tampered mtimes,
+timezone changes, and DST transitions can affect the window boundary and UTC
+conversion. Other unrecognized timestamp forms on recognized events are gaps.
+Unrelated/unrecognized message types are not a complete audit trail.
+
+wtmp/btmp decoding uses an **existing `utmpdump`**, from util-linux or older
+sysvinit tools. It runs only in dump mode and reads a stream, including gzip
+input; it never uses reverse/write mode. Missing decoders or gzip, failed reads,
+corrupt compressed input and absent source families produce coverage gaps.
+Rotated binary files must match the target's native ABI; decoder/version limits
+can truncate stored fields or omit damaged records.
+
+Classic lastlog is a sparse, UID-indexed database, normally not rotated.
+Uncompressed files are read one record per current local passwd UID using
+seeks, without expanding holes or copying the database. Native Linux glibc
+x86/x86_64 (292-byte) and AArch64 (296-byte) layouts are supported; other
+architectures are explicitly reported as gaps. Deleted/NSS-only accounts are not
+enumerated, and names reflect current UID assignments. Gzip lastlog rotations
+are streamed once with a 64 MiB expanded-input bound; truncation/decompression
+failures report incomplete coverage. Lastlog records show each account's latest
+recorded login, not a history of all its sessions.
+
+No decompressed log/database files are created. Authentication ordering uses a
+stable merge sort in awk memory, with no external sort or disk-spill fallback.
+Large inputs therefore require enough RAM; processing failures report a coverage
+gap. Internal text streams use pipes rather than here-strings/documents that
+older Bash versions can back with temporary files. This feature does not
+query journald, lastlog2/wtmpdb SQLite backends, remote collectors or external
+identity providers. Missing classic sources on newer/journal-only installations
+are reported as coverage limitations, not evidence that no logins occurred.
+Logs and login databases can be incomplete or altered on a compromised host.
 
 ## Staging and home file sweep
 
@@ -309,11 +404,11 @@ Network/process snapshots are not atomic; PID reuse and short-lived sockets can
 affect attribution. Socket ownership does not establish which process originally
 created an inherited or passed file descriptor.
 
-"Read-only" means Combotux issues inspection commands and does not intentionally
-change configuration or remediate the host. Reads may update access times and
-produce audit records. For high-assurance investigations, corroborate with logs,
-trusted package manifests, trusted tooling, or offline evidence.
-SSH mode also produces ordinary SSH and optional sudo login/audit records.
+The read-only contract at the start of this README applies to all current checks,
+including SSH/fleet mode. Ordinary filesystem metadata, SSH/sudo login records,
+audit records, and helper/library bookkeeping remain possible. For high-assurance
+investigations, corroborate with trusted tooling or offline evidence rather than
+assuming a live scan leaves the system byte-for-byte unchanged.
 
 ## Development
 
@@ -333,6 +428,10 @@ and record visibility failures with `gap message`. Keep host-controlled strings
 as data, use NUL-delimited paths, and avoid features absent from older Bash and
 GNU tools. Add a fixture that verifies both a suspicious case and its legitimate
 counterpart when applicable.
+Keep the read-only default: do not introduce filesystem writes, persistent scan
+artifacts, disk-backed temporary processing, or remediation without an explicit
+request and a separately documented mode. Existing fixture checks compare file
+contents, modes, mtimes, directory entries and a dedicated temporary directory.
 
 Technical references:
 [systemd unit load paths](https://www.freedesktop.org/software/systemd/man/247/systemd.unit.html),
@@ -341,4 +440,6 @@ Technical references:
 [kernel proc TCP format](https://docs.kernel.org/5.19/networking/proc_net_tcp.html),
 [SSH options](https://man.openbsd.org/ssh.1),
 [SSH client configuration](https://man.openbsd.org/ssh_config.5), and
-[SSH server configuration](https://man.openbsd.org/sshd_config.5).
+[SSH server configuration](https://man.openbsd.org/sshd_config.5),
+[utmpdump](https://manpages.debian.org/unstable/util-linux/utmpdump.1.en.html), and
+[classic lastlog](https://www.man7.org/linux/man-pages/man8/lastlog.8.html).

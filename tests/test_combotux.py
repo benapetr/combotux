@@ -1,11 +1,14 @@
 """Offline fixtures: never inspect or alter the host's persistence configuration."""
 import os
+import gzip
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import random
 import unittest
 
 
@@ -39,6 +42,8 @@ PROC=$ROOT/proc
 NOW=1800000000
 SELF=/combotux.sh
 PKG=none
+# SSH fixtures should not invoke their fake transport for capability discovery.
+ssh_supports_update_host_keys() { return 0; }
 # GNU stat shim allows the same deterministic fixtures on macOS and Linux.
 stat() {
     local format= path=
@@ -87,6 +92,29 @@ stat() {
 
     def socket_owner(self, pid, inode, fd=3):
         (self.proc / str(pid) / "fd" / str(fd)).symlink_to(f"socket:[{inode}]")
+
+    def auth_line(self, message, seconds_ago=60, program="sshd[123]", bsd=False):
+        stamp = datetime.fromtimestamp(self.now - seconds_ago, timezone.utc)
+        timestamp = stamp.strftime("%b %d %H:%M:%S") if bsd else stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return f"{timestamp} host {program}: {message}\n"
+
+    def lastlog_record(self, path, uid, timestamp=None, width=4, tty="pts/1", peer="192.0.2.1"):
+        target = self.root / path
+        if not target.exists():
+            self.file(path)
+        record = int(self.now - 60 if timestamp is None else timestamp).to_bytes(width, sys.byteorder)
+        record += tty.encode().ljust(32, b"\0") + peer.encode().ljust(256, b"\0")
+        with target.open("r+b") as stream:
+            stream.seek(uid * (width + 288))
+            stream.write(record)
+        return target
+
+    def minimal_auth_sources(self):
+        self.file("etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:10:10::/home/alice:/bin/bash\n")
+        self.file("var/log/wtmp")
+        self.file("var/log/btmp")
+        self.file("var/log/lastlog")
+        self.file("var/log/auth.log")
 
     def test_kernel_disguise_requires_userspace_executable(self):
         self.process(100, "[kworker]", "/tmp/.cache/deadbeef01234567", ["[kworker]"])
@@ -256,6 +284,7 @@ detect_os() { GAPS=0; }
 scan_processes() { :; }
 scan_network() { :; }
 scan_ssh_configs() { :; }
+scan_login_auth() { :; }
 scan_units() { :; }
 scan_persistence() { :; }
 scan_staging_files() { :; }
@@ -289,7 +318,9 @@ scan_binaries() { :; }
                            (["--days", "99999999999999999"], 64), (["--days", "01"], 64),
                            (["--days"], 64), (["--color", "bad"], 64), (["--bad"], 64),
                            (["-h"], 64), (["--host", ""], 64), (["--fleet"], 64),
-                           (["--sudo"], 64), (["-h", "one", "-f", "hosts"], 64)):
+                           (["--sudo"], 64), (["-h", "one", "-f", "hosts"], 64),
+                           (["--auth-limit"], 64), (["--auth-limit", "0"], 64),
+                           (["--auth-limit", "10001"], 64), (["--auth-limit", "01"], 64)):
             result = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True)
             self.assertEqual(result.returncode, code, (args, result.stderr))
 
@@ -302,9 +333,10 @@ ssh() {
 }
 ''')
         self.assertIn("arg=<root@server.example>", out)
-        self.assertIn("arg=<bash -c ", out)
-        self.assertIn("combotux --days 14 --color never --deep>", out)
-        for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=10", "-T"):
+        self.assertIn("arg=<bash -s -- --ssh-worker --days 14 --color never --deep>", out)
+        for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=10", "-T", "-a", "-x",
+                       "CheckHostIP=no", "ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes",
+                       "PermitLocalCommand=no", "Tunnel=no", "UpdateHostKeys=no"):
             self.assertIn(f"arg=<{option}>", out)
         self.assertIn("server.example: findings present (scan exit=1)", out)
         self.assertIn("status=1", out)
@@ -362,8 +394,7 @@ done
         out = self.run_scan('main --host admin@server --sudo --color always; echo "status=$?"', r'''
 ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
 ''')
-        self.assertIn("arg=<sudo -n bash -c ", out)
-        self.assertIn("combotux --days 7 --color always>", out)
+        self.assertIn("arg=<sudo -n bash -s -- --ssh-worker --days 7 --color always>", out)
         self.assertIn("status=0", out)
 
     def test_remote_command_failure_is_incomplete_overall(self):
@@ -382,7 +413,7 @@ ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
         # Plain bash -s remains usable in addition to the SSH wrapper.
         result = subprocess.run([BASH, "-s", "--", "--version"], input=SCRIPT.read_bytes(), capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(b"Combotux 0.3.0", result.stdout)
+        self.assertIn(b"Combotux 0.4.0", result.stdout)
 
     def test_mock_ssh_executes_streamed_payload(self):
         out = self.run_scan('main -h server --no-color; echo "status=$?"', r'''
@@ -392,7 +423,7 @@ ssh() {
     "$BASH" -c "$1 --version"
 }
 ''')
-        self.assertIn("Combotux 0.3.0", out)
+        self.assertIn("Combotux 0.4.0", out)
         self.assertIn("status=0", out)
 
     def test_sudo_failure_not_misclassified_as_findings(self):
@@ -410,7 +441,7 @@ ssh() {
 ssh() {
     while [ "$1" != -- ]; do shift; done
     shift 2
-    { cat; printf '\nmain() { return %s; }\n' "$TEST_SCAN_STATUS"; } | "$BASH" -c "$1"
+    awk -v status="$TEST_SCAN_STATUS" '/^# Execute entry point/ {print "main() { return " status "; }"} {print}' | "$BASH" -c "$1"
 }
 '''
             out = self.run_scan(f'TEST_SCAN_STATUS={code}; main -h server --no-color; echo "status=$?"', prelude)
@@ -813,6 +844,221 @@ ssh() {
         self.assertIn("STAGING_FILE: /home/alice/.cache/visible", out)
         self.assertIn("/tmp/.bad?[2J?name", out)
         self.assertNotIn("\x1b", out)
+
+    def test_auth_parser_success_failure_fingerprints_and_redaction(self):
+        text = self.auth_line("Accepted publickey for alice from 154.26.214.82 port 50000 ssh2: ED25519 SHA256:abc123+/=")
+        text += self.auth_line("Failed password for invalid user bob from 186.244.249.128 port 50001 ssh2")
+        text += self.auth_line("Accepted publickey for root from ::1 port 50002 ssh2: RSA 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff")
+        text += self.auth_line("alice : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/bin/echo SECRET_TOKEN", program="sudo[321]")
+        self.file("var/log/auth.log", text)
+        out = self.run_scan('auth_parse text /var/log/auth.log "$NOW" 0 < "$ROOT/var/log/auth.log"')
+        self.assertIn(f"{self.now - 60}|SSH_ACCEPT|alice|154.26.214.82|SHA256:abc123+/=", out)
+        self.assertIn("|SSH_FAILURE|bob|186.244.249.128|", out)
+        self.assertIn("|MD5:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff|", out)
+        self.assertIn("|SUDO|alice|-|-|sudo->root|", out)
+        self.assertNotIn("SECRET_TOKEN", out)
+        self.assertNotIn("COMMAND=", out)
+
+    def test_auth_yearless_syslog_new_year_and_utc_offset(self):
+        self.now = int(datetime(2027, 1, 2, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.file("log", "Dec 31 23:59:00 host sshd[1]: Accepted password for alice from 192.0.2.1 port 22 ssh2\n")
+        out = self.run_scan(f'NOW={self.now}; auth_parse text log "$NOW" 0 < "$ROOT/log"')
+        expected = int(datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc).timestamp())
+        self.assertIn(f"{expected}|SSH_ACCEPT", out)
+        self.assertIn("year/timezone-inferred", out)
+        explicit = datetime.fromtimestamp(self.now - 60, timezone.utc).astimezone(timezone(timedelta(hours=7))).isoformat()
+        self.file("log", f"{explicit} host sshd[1]: Accepted password for alice from ::1 port 22 ssh2\n")
+        out = self.run_scan(f'NOW={self.now}; auth_parse text log "$NOW" 0 < "$ROOT/log"')
+        self.assertIn(f"{self.now - 60}|SSH_ACCEPT", out)
+
+    def test_auth_filters_old_events_and_marks_invalid_future_timestamps(self):
+        self.file("log", self.auth_line("Accepted password for old from 192.0.2.1 port 22 ssh2", seconds_ago=9 * 86400) +
+                  self.auth_line("Accepted password for future from 192.0.2.1 port 22 ssh2", seconds_ago=-86400) +
+                  "not-a-date host sshd[1]: Accepted password for broken from ::1 port 22 ssh2\n")
+        out = self.run_scan('auth_parse text log "$NOW" 0 < "$ROOT/log"')
+        self.assertNotIn("|SSH_ACCEPT|", out)
+        self.assertIn("future-dated", out)
+        self.assertIn("unparsed authentication records/timestamps", out)
+
+    def test_auth_rfc5424_and_new_sshd_program_names(self):
+        stamp = datetime.fromtimestamp(self.now - 60, timezone.utc).isoformat()
+        self.file("log", f"<38>1 {stamp} host sshd-session 321 - - Accepted publickey for alice from 2001:db8::1 port 22 ssh2: ED25519 SHA256:key\n" +
+                  self.auth_line("Failed password for alice from ::1 port 22 ssh2", program="sshd-auth[322]"))
+        out = self.run_scan('auth_parse text log "$NOW" 0 < "$ROOT/log"')
+        self.assertIn("|SSH_ACCEPT|alice|2001:db8::1|SHA256:key|publickey|321|", out)
+        self.assertIn("|SSH_FAILURE|alice|::1|", out)
+
+    def test_auth_log_rotations_gzip_and_correlations(self):
+        self.minimal_auth_sources()
+        self.file("var/log/secure-20270115", self.auth_line("Failed password for alice from 192.0.2.1 port 22 ssh2", 100))
+        self.file("var/log/auth.log", self.auth_line("Accepted publickey for alice from 192.0.2.1 port 22 ssh2: ED25519 SHA256:shared", 80) +
+                  self.auth_line("pam_unix(sshd:session): session opened for user alice(uid=10) by (uid=0)", 79))
+        with gzip.open(self.root / "var/log/auth.log.2.gz", "wb") as stream:
+            stream.write(self.auth_line("Accepted publickey for root from 198.51.100.1 port 22 ssh2: ED25519 SHA256:shared", 90).encode())
+        out = self.run_scan("scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }')
+        self.assertIn("fingerprint=SHA256:shared", out)
+        self.assertIn("peer=192.0.2.1(PID-correlated)", out)
+        self.assertIn("user_count=2", out)
+        self.assertIn("peer_count=2", out)
+        self.assertIn("user=alice peer=192.0.2.1 ssh_accepted=1 ssh_failed=1", out)
+        self.assertIn("/var/log/auth.log.2.gz", out)
+        self.assertNotIn("[GAP]", out)
+
+    def test_utmp_dump_formats_and_rotated_gzip(self):
+        self.minimal_auth_sources()
+        stamp = datetime.fromtimestamp(self.now - 60, timezone.utc)
+        row = f"[7] [00123] [ts/1] [alice] [pts/1] [client] [192.0.2.1] [{stamp.isoformat()}]\n"
+        self.file("var/log/wtmp.1", row)
+        old_row = f"[6] [00124] [ts/2] [bob] [ssh:notty] [client] [192.0.2.2] [{stamp.strftime('%a %b %d %H:%M:%S %Y UTC')}]\n"
+        with gzip.open(self.root / "var/log/btmp.1.gz", "wb") as stream:
+            stream.write(old_row.encode())
+        out = self.run_scan("scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }')
+        self.assertIn("event=WTMP_LOGIN user=alice peer=192.0.2.1", out)
+        self.assertIn("event=BTMP_FAILURE user=bob peer=192.0.2.2", out)
+        self.assertIn("wtmp_logins=1", out)
+        self.assertIn("btmp_failures=1", out)
+        self.assertNotIn("[GAP]", out)
+
+    def test_lastlog_sparse_targeted_uid_reads(self):
+        self.file("etc/passwd", "alice:x:1000:1000::/home/alice:/bin/bash\n")
+        self.lastlog_record("var/log/lastlog", 1000)
+        out = self.run_scan('auth_lastlog "$ROOT/var/log/lastlog" /var/log/lastlog', 'uname() { echo x86_64; }')
+        self.assertIn(f"{self.now - 60}|LASTLOG|alice|192.0.2.1", out)
+        self.assertIn("/var/log/lastlog:uid=1000", out)
+        self.assertNotIn("GAP", out)
+
+    def test_lastlog_gzip_and_64bit_time_layout(self):
+        self.file("etc/passwd", "alice:x:2:2::/home/alice:/bin/bash\n")
+        path = self.lastlog_record("var/log/lastlog.1", 2, width=8, peer="2001:db8::1")
+        with gzip.open(self.root / "var/log/lastlog.1.gz", "wb") as stream:
+            stream.write(path.read_bytes())
+        out = self.run_scan('auth_lastlog "$ROOT/var/log/lastlog.1.gz" /var/log/lastlog.1.gz', 'uname() { echo aarch64; }')
+        self.assertIn("|LASTLOG|alice|2001:db8::1", out)
+        self.assertNotIn("GAP", out)
+
+    def test_auth_duplicates_only_across_sources_and_display_limit(self):
+        self.minimal_auth_sources()
+        row = self.auth_line("Failed password for alice from 192.0.2.1 port 22 ssh2")
+        self.file("var/log/auth.log", row * 3)
+        self.file("var/log/auth.log.1", row * 3)
+        out = self.run_scan("AUTH_LIMIT=2; scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }')
+        self.assertEqual(out.count("[INFO] AUTH_EVENT:"), 2)
+        self.assertIn("ssh_failed=3", out)
+        self.assertIn("duplicate observations suppressed: 3", out)
+        self.assertIn("Auth display capped at 2", out)
+
+    def test_auth_missing_corrupt_and_unsupported_sources_are_gaps(self):
+        self.file("var/log/auth.log.1.gz", "not gzip")
+        self.file("var/log/lastlog2.db", "database")
+        out = self.run_scan("scan_login_auth")
+        self.assertIn("Cannot fully read/decompress", out)
+        self.assertIn("Unsupported authentication compression/database", out)
+        self.assertIn("No wtmp authentication source found", out)
+        self.assertIn("No btmp authentication source found", out)
+
+    def test_auth_unsupported_lastlog_architecture_is_gap(self):
+        self.file("var/log/lastlog", "binary")
+        out = self.run_scan('auth_lastlog "$ROOT/var/log/lastlog" /var/log/lastlog', 'uname() { echo unknown; }')
+        self.assertIn("unsupported native lastlog layout", out)
+
+    def test_auth_limit_forwarded_over_ssh(self):
+        out = self.run_scan('main -h server --auth-limit 50 --no-color; echo "status=$?"',
+                            'ssh() { printf "arg=<%s>\\n" "$@"; cat > /dev/null; return 20; }')
+        self.assertIn("--auth-limit 50>", out)
+        self.assertIn("status=0", out)
+
+    def test_auth_pipeline_failure_is_gap(self):
+        self.minimal_auth_sources()
+        out = self.run_scan("scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }; auth_sort_records() { cat > /dev/null; return 1; }')
+        self.assertIn("Authentication correlation pipeline failed", out)
+
+    def test_auth_missing_native_decoder_is_gap(self):
+        self.minimal_auth_sources()
+        out = self.run_scan("scan_login_auth", r'''
+uname() { echo x86_64; }
+command() { case "$1:$2" in -v:utmpdump) return 1 ;; *) builtin command "$@" ;; esac; }
+''')
+        self.assertIn("utmpdump unavailable; cannot decode /var/log/wtmp", out)
+        self.assertIn("utmpdump unavailable; cannot decode /var/log/btmp", out)
+
+    def test_auth_reading_preserves_logs_and_contents(self):
+        self.minimal_auth_sources()
+        self.lastlog_record("var/log/lastlog", 10)
+        self.file("var/log/auth.log", self.auth_line("Accepted password for alice from 192.0.2.1 port 22 ssh2"))
+        paths = list((self.root / "var/log").iterdir())
+        before = {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in paths}
+        self.run_scan("scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }')
+        after = {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in paths}
+        self.assertEqual(before, after)
+
+    def test_auth_malformed_binary_and_decoder_failure_are_gaps(self):
+        self.minimal_auth_sources()
+        self.file("var/log/wtmp", "malformed dump fixture")
+        out = self.run_scan("scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }')
+        self.assertIn("unparsed authentication records/timestamps", out)
+        out = self.run_scan("scan_login_auth", 'utmpdump() { cat > /dev/null; return 1; }; uname() { echo x86_64; }')
+        self.assertIn("Cannot fully decode /var/log/wtmp", out)
+
+    def test_auth_partial_lastlog_and_output_control_characters(self):
+        self.file("etc/passwd", "alice:x:0:0::/home/alice:/bin/bash\n")
+        self.file("var/log/lastlog", "partial")
+        out = self.run_scan('auth_lastlog "$ROOT/var/log/lastlog" /var/log/lastlog', 'uname() { echo x86_64; }')
+        self.assertIn("partial or invalid lastlog records", out)
+        self.minimal_auth_sources()
+        self.file("var/log/auth.log", self.auth_line("Accepted password for alice\x1b[2J from 192.0.2.1 port 22 ssh2"))
+        out = self.run_scan("scan_login_auth", 'utmpdump() { cat; }; uname() { echo x86_64; }')
+        self.assertNotIn("\x1b", out)
+        self.assertIn("alice?[2J", out)
+
+    def test_auth_sort_is_stable_and_uses_no_external_sort(self):
+        rng = random.Random(17)
+        rows = [f"{rng.randrange(-1, 200)}|record-{i}" for i in range(10001)]
+        self.file("records", "\n".join(rows) + "\n")
+        out = self.run_scan('auth_sort_records < "$ROOT/records"',
+                            'sort() { echo EXTERNAL_SORT_MUST_NOT_RUN; return 1; }')
+        self.assertEqual(out.splitlines(), sorted(rows, key=lambda row: int(row.split("|")[0])))
+
+    def test_scan_creates_no_files_or_temporary_directory_entries(self):
+        self.minimal_auth_sources()
+        self.network_tables()
+        self.file("tmp/.payload", "#!/bin/sh\nexit 0\n")
+        self.file("root/.ssh/config", "RemoteForward 22001 localhost:22\n" * 20)
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        def snapshot():
+            return {str(p): (p.stat().st_mode, p.stat().st_mtime_ns,
+                             p.read_bytes() if p.is_file() else None)
+                    for p in self.root.rglob("*")}
+        before = snapshot()
+        self.run_scan('TMPDIR=$ROOT/scratch; export TMPDIR; usage > /dev/null; '
+                      'scan_processes; scan_network; scan_ssh_configs; scan_login_auth; '
+                      'scan_units; scan_persistence; scan_staging_files; scan_binaries',
+                      'utmpdump() { cat; }; uname() { echo x86_64; }')
+        self.assertEqual(before, snapshot())
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_legacy_ssh_omits_unsupported_host_key_update_option(self):
+        out = self.run_scan('main -h server --no-color; echo "status=$?"', r'''
+ssh_supports_update_host_keys() { return 1; }
+ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
+''')
+        self.assertNotIn("UpdateHostKeys=", out)
+        self.assertIn("arg=<CheckHostIP=no>", out)
+        self.assertIn("arg=<ControlPath=none>", out)
+        self.assertIn("status=0", out)
+
+    def test_ssh_capability_probe_does_not_connect(self):
+        out = self.run_scan(r'''
+source "$COMBOTUX_SCRIPT"
+ssh() {
+    [ "$#" -eq 5 ] && [ "$1" = -F ] && [ "$2" = /dev/null ] &&
+    [ "$3" = -o ] && [ "$4" = UpdateHostKeys=no ] && [ "$5" = -V ]
+}
+ssh_supports_update_host_keys; echo "modern=$?"
+ssh() { return 255; }
+ssh_supports_update_host_keys; echo "legacy=$?"
+''')
+        self.assertEqual(out.splitlines(), ["modern=0", "legacy=255"])
 
 
 if __name__ == "__main__":
