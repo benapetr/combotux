@@ -21,9 +21,54 @@ leave the underlying disk byte-for-byte unchanged.
 
 ```sh
 sudo bash ./combotux.sh
-sudo bash ./combotux.sh --days 14 --deep
+sudo bash ./combotux.sh --level 2 --days 14
 bash ./combotux.sh --help
 ```
+
+## Scan levels
+
+The default is **level 1 (quick)**. It avoids recursive home/temporary sweeps,
+auth-history decoding, and the OS executable inventory. Ordinary scripts in
+home repositories, such as `91-roll_to_timestamp.sh` or
+`78-add_tns_alias_for_source_db.sh`, are inspected only at level 3.
+
+| Check | 1 / quick (default) | 2 / standard | 3 / full |
+| --- | --- | --- | --- |
+| Process identity, suspicious paths, deleted/memfd executables, SSH flags | Yes | Yes | Yes |
+| Network sockets and owning-process identity/package checks | Yes | Yes | Yes |
+| SSH client/server configuration | Yes | Yes | Yes |
+| Local/runtime systemd units and per-user units | Yes | Yes | Yes |
+| Vendor systemd directories | Enabled/local-link targets only | Inventory | Inventory |
+| Unit ownership | Local entries except enablement links | All inspected entries | All inspected entries |
+| Cron, startup and loader persistence content | Yes | Yes | Yes |
+| Process/unit/persistence recency and persistence ownership | No | Yes | Yes |
+| Files under discovered homes' `~/.ssh` | Yes | Yes | Yes |
+| Recursive `/tmp`, `/var/tmp`, `/dev/shm`, `/run/shm` sweep | No | Yes | Yes |
+| Login/auth logs and binary databases, including rotations/gzip | No | Yes | Yes |
+| Executable ownership inventory | No | Focused OS executable paths | Throughout `/usr` and OS library paths |
+| Recursive general home and service-account home sweep | No | No | Yes |
+| INFO finding lines | With `--verbose` | Shown | Shown |
+
+```sh
+sudo bash ./combotux.sh                       # Quick, quieter routine scan
+sudo bash ./combotux.sh --level standard      # More evidence and inventory
+sudo bash ./combotux.sh --level full          # Includes all home files
+sudo bash ./combotux.sh --verbose             # Quick checks with INFO detail
+bash ./combotux.sh -f hosts.txt --level 2
+```
+
+`--level` accepts `1`, `2`, `3`, `quick`, `standard`, or `full`. `--deep` is
+retained as an alias for `--level 3`; if scope options are repeated, the last one
+wins. Level 3 includes the previous broad `--deep` executable inventory.
+`--verbose` (or `-v`) changes level-1 output, without enabling heavier checks.
+HIGH, REVIEW, and GAP lines are always shown. Hidden INFO findings remain in
+the counts and exit status; the summary tells you how many were hidden.
+
+The banner identifies the selected scope. Checks omitted by that level are
+intentional scope choices and do not count as coverage gaps. A successful quick
+scan says nothing about files or logs it did not inspect. Levels describe
+relative intensity, not a time limit: busy socket tables, large persistence
+trees, slow package databases and remote storage can still make a scan slow.
 
 ## Scanning over SSH
 
@@ -33,7 +78,7 @@ Use the same script from a central jump host:
 bash ./combotux.sh -h root@server.example.org
 bash ./combotux.sh --host admin@server.example.org --sudo --days 14
 bash ./combotux.sh -f hosts.txt
-bash ./combotux.sh --fleet hosts.txt --sudo --deep --no-color > fleet-report.txt
+bash ./combotux.sh --fleet hosts.txt --sudo --level 2 --no-color > fleet-report.txt
 ```
 
 `-h` selects a host; use `--help` for help. `--host` and `--fleet` are mutually
@@ -71,7 +116,7 @@ there is no overall timeout for a running scan.
 
 The controller streams its local script to Bash on each target through SSH stdin,
 without installing a script or writing a temporary script file remotely. Only
-scan settings (`--days`, `--deep`, and the resolved color setting) are forwarded;
+scan settings (level, verbosity, `--days`, `--auth-limit`, and resolved color) are forwarded;
 SSH targets never receive the fleet list. The controller may run on macOS or
 Linux with Bash and OpenSSH; target hosts must meet the Linux requirements below.
 SSH mode requires running a readable local script file.
@@ -127,7 +172,7 @@ also count as coverage gaps. All findings are still printed in an incomplete sca
 | Other persistence | Cron and at spools, SysV init scripts, Upstart jobs, rc.local, inittab, shell startup files, SSH rc files and loader configuration |
 | Persistence content | Temporary path references, simple download-to-shell pipelines, base64 decode usage and loader environment overrides |
 | OS executable paths | Package-unowned regular files with any execute bit in `/usr/bin`, `/usr/sbin`, `/usr/libexec`, `/bin`, `/sbin`, `/usr/local/bin` and `/usr/local/sbin` |
-| Deep scan | Extends executable ownership scanning throughout `/usr`, `/lib` and `/lib64` as well as `/bin` and `/sbin`, deduplicating merged directory aliases |
+| Full scan (level 3 / --deep) | Extends executable ownership scanning throughout `/usr`, `/lib` and `/lib64` as well as `/bin` and `/sbin`, deduplicating merged directory aliases |
 
 Legitimate kernel threads are excluded using the `PF_KTHREAD` flag in procfs.
 An empty command line alone is not treated as proof of a kernel thread. Processes
@@ -157,7 +202,7 @@ presence is reported without assuming the timer is enabled or active.
 
 ## Login and authentication history
 
-Every scan inventories `/var/log/wtmp*`, `btmp*`, `lastlog*`, `secure*`, and
+Levels 2 and 3 inventory `/var/log/wtmp*`, `btmp*`, `lastlog*`, `secure*`, and
 `auth.log*`, including numbered/date rotations and `.gz` files. The recent window
 is controlled by `--days` (seven days by default). Reports show newest observations
 first, with UTC timestamps, epoch seconds, users, recorded source IPs/hostnames,
@@ -166,14 +211,16 @@ file/line or lastlog UID. Fields absent from the source remain unknown; no DNS
 lookups are performed.
 
 ```sh
-sudo bash ./combotux.sh --days 14 --auth-limit 500
-bash ./combotux.sh --fleet hosts.txt --sudo --days 3 --auth-limit 100
+sudo bash ./combotux.sh --level 2 --days 14 --auth-limit 500
+bash ./combotux.sh --fleet hosts.txt --sudo --level 2 --days 3 --auth-limit 100
 ```
 
 `--auth-limit` accepts 1–10000 and defaults to 200 displayed events and rows in
 each summary. All parsed recent observations still contribute to totals and
 correlation when display is capped. INFO findings are evidence for review, not
 an automatic assessment that a successful or failed login was malicious.
+Setting `--days` or `--auth-limit` does not enable auth history at level 1;
+select level 2 or 3 for this section.
 
 `AUTH_EVENT` includes recognized SSH successes, failures and invalid-user
 attempts; PAM authentication failures and opened/closed sessions; sudo activity;
@@ -234,8 +281,9 @@ Logs and login databases can be incomplete or altered on a compromised host.
 
 ## Staging and home file sweep
 
-Every scan recursively sweeps `/tmp`, `/var/tmp`, `/dev/shm`, `/run/shm`, `/home`,
-`/root`, and additional absolute home directories listed in local `/etc/passwd`.
+Every level sweeps discovered homes' `~/.ssh` directories. Level 2 adds recursive
+`/tmp`, `/var/tmp`, `/dev/shm`, and `/run/shm` sweeps. Level 3 also recursively
+sweeps `/home`, `/root`, and additional absolute homes in local `/etc/passwd`.
 It checks files on disk regardless of whether a process is running from them.
 Symlink aliases and homes already covered by an earlier directory are skipped.
 Service-account placeholder homes `/`, `/proc`, `/sys`, `/dev`, and `/run` are
@@ -272,7 +320,7 @@ entries are not followed, although an explicitly selected sweep root can itself
 be a symlink. Unreadable headers, unavailable mode metadata and traversal errors
 produce coverage gaps. The scanner's own script inode is excluded.
 
-This recursive sweep can be expensive on large homes and service-account data
+The level-3 recursive sweep can be expensive on large homes and service-account data
 directories. It has no age/depth filter and crosses nested mounts. `--days` only
 controls the existing recency checks; it does not exclude old staged files.
 Directory enumeration, metadata, and content reads are live snapshots, so file
@@ -380,12 +428,13 @@ Rules have stable identifiers such as `PROC_KERNEL_DISGUISE`, `UNIT_UNOWNED`, an
 
 | Exit status | Meaning |
 | --- | --- |
-| 0 | Scan completed without findings or recorded gaps |
+| 0 | Selected scan scope completed without findings or recorded gaps |
 | 1 | Findings present, with no recorded gaps |
 | 2 | Scan incomplete, interrupted, or prerequisites unavailable; takes precedence over findings |
 | 64 | Invalid command-line arguments |
 
 An INFO finding also produces status 1. A clean host can have many findings.
+This includes INFO findings hidden by the level-1 output policy.
 An exit status of 0 does not establish that a host is clean.
 
 ## Scope and limitations

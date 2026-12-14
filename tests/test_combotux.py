@@ -42,6 +42,9 @@ PROC=$ROOT/proc
 NOW=1800000000
 SELF=/combotux.sh
 PKG=none
+# Component fixtures exercise the complete pre-level check scope. Separate
+# orchestration tests below assert that the actual CLI defaults to level 1.
+SCAN_LEVEL=3
 # SSH fixtures should not invoke their fake transport for capability discovery.
 ssh_supports_update_host_keys() { return 0; }
 # GNU stat shim allows the same deterministic fixtures on macOS and Linux.
@@ -115,6 +118,21 @@ stat() {
         self.file("var/log/btmp")
         self.file("var/log/lastlog")
         self.file("var/log/auth.log")
+
+    @staticmethod
+    def profile_prelude():
+        return r'''
+uname() { echo Linux; }
+detect_os() { GAPS=0; }
+scan_processes() { echo CALLED:processes; }
+scan_network() { echo CALLED:network; }
+scan_ssh_configs() { echo CALLED:ssh-configs; }
+scan_login_auth() { echo CALLED:auth; }
+scan_units() { echo CALLED:units; }
+scan_persistence() { echo CALLED:persistence; }
+scan_staging_files() { echo CALLED:staging; }
+scan_binaries() { echo "CALLED:binaries:deep=$DEEP"; }
+'''
 
     def test_kernel_disguise_requires_userspace_executable(self):
         self.process(100, "[kworker]", "/tmp/.cache/deadbeef01234567", ["[kworker]"])
@@ -320,7 +338,9 @@ scan_binaries() { :; }
                            (["-h"], 64), (["--host", ""], 64), (["--fleet"], 64),
                            (["--sudo"], 64), (["-h", "one", "-f", "hosts"], 64),
                            (["--auth-limit"], 64), (["--auth-limit", "0"], 64),
-                           (["--auth-limit", "10001"], 64), (["--auth-limit", "01"], 64)):
+                           (["--auth-limit", "10001"], 64), (["--auth-limit", "01"], 64),
+                           (["--level"], 64), (["--level", "0"], 64), (["--level", "4"], 64),
+                           (["--level", "01"], 64), (["--level", "bogus"], 64)):
             result = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True)
             self.assertEqual(result.returncode, code, (args, result.stderr))
 
@@ -333,7 +353,7 @@ ssh() {
 }
 ''')
         self.assertIn("arg=<root@server.example>", out)
-        self.assertIn("arg=<bash -s -- --ssh-worker --days 14 --color never --deep>", out)
+        self.assertIn("arg=<bash -s -- --ssh-worker --days 14 --color never --level 3>", out)
         for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=10", "-T", "-a", "-x",
                        "CheckHostIP=no", "ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes",
                        "PermitLocalCommand=no", "Tunnel=no", "UpdateHostKeys=no"):
@@ -394,7 +414,7 @@ done
         out = self.run_scan('main --host admin@server --sudo --color always; echo "status=$?"', r'''
 ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
 ''')
-        self.assertIn("arg=<sudo -n bash -s -- --ssh-worker --days 7 --color always>", out)
+        self.assertIn("arg=<sudo -n bash -s -- --ssh-worker --days 7 --color always --level 3>", out)
         self.assertIn("status=0", out)
 
     def test_remote_command_failure_is_incomplete_overall(self):
@@ -413,7 +433,7 @@ ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
         # Plain bash -s remains usable in addition to the SSH wrapper.
         result = subprocess.run([BASH, "-s", "--", "--version"], input=SCRIPT.read_bytes(), capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(b"Combotux 0.4.0", result.stdout)
+        self.assertIn(b"Combotux 0.5.0", result.stdout)
 
     def test_mock_ssh_executes_streamed_payload(self):
         out = self.run_scan('main -h server --no-color; echo "status=$?"', r'''
@@ -423,7 +443,7 @@ ssh() {
     "$BASH" -c "$1 --version"
 }
 ''')
-        self.assertIn("Combotux 0.4.0", out)
+        self.assertIn("Combotux 0.5.0", out)
         self.assertIn("status=0", out)
 
     def test_sudo_failure_not_misclassified_as_findings(self):
@@ -1059,6 +1079,148 @@ ssh() { return 255; }
 ssh_supports_update_host_keys; echo "legacy=$?"
 ''')
         self.assertEqual(out.splitlines(), ["modern=0", "legacy=255"])
+
+    def test_actual_default_level_is_quick(self):
+        out = self.run_scan('source "$COMBOTUX_SCRIPT"; echo "level=$SCAN_LEVEL verbose=$VERBOSE"')
+        self.assertEqual(out.strip(), "level=1 verbose=0")
+
+    def test_quick_profile_omits_heavy_scan_families(self):
+        (self.proc / "1").mkdir()
+        out = self.run_scan('SCAN_LEVEL=1; main --no-color; echo "status=$?"', self.profile_prelude())
+        for check in ("processes", "network", "ssh-configs", "units", "persistence", "staging"):
+            self.assertIn(f"CALLED:{check}", out)
+        self.assertNotIn("CALLED:auth", out)
+        self.assertNotIn("CALLED:binaries", out)
+        self.assertIn("Scan level: 1 (quick)", out)
+        self.assertIn("status=0", out)
+
+    def test_profiles_and_aliases_control_binary_depth(self):
+        (self.proc / "1").mkdir()
+        for option, level in (("--level 1", 1), ("--level quick", 1), ("--level 2", 2),
+                              ("--level standard", 2), ("--level 3", 3), ("--level full", 3),
+                              ("--deep", 3), ("--deep --level 1", 1), ("--level 1 --deep", 3)):
+            out = self.run_scan(f'main {option} --no-color; echo "status=$?"', self.profile_prelude())
+            self.assertIn(f"Scan level: {level}", out)
+            if level >= 2:
+                self.assertIn("CALLED:auth", out)
+                self.assertIn(f"CALLED:binaries:deep={int(level == 3)}", out)
+            else:
+                self.assertNotIn("CALLED:auth", out)
+                self.assertNotIn("CALLED:binaries", out)
+            self.assertIn("status=0", out)
+
+    def test_quick_output_hides_info_but_keeps_counts_and_all_alerts(self):
+        (self.proc / "1").mkdir()
+        prelude = self.profile_prelude() + r'''
+scan_processes() {
+    finding INFO CONTEXT contextual-info
+    finding REVIEW ALERT unusual
+    finding HIGH PRIORITY important
+    gap inaccessible
+}
+'''
+        for verbose in (False, True):
+            option = "--verbose" if verbose else ""
+            out = self.run_scan(f'main --level 1 {option} --no-color; echo "status=$?"', prelude)
+            self.assertEqual("[INFO] CONTEXT:" in out, verbose)
+            self.assertIn("[REVIEW] ALERT:", out)
+            self.assertIn("[HIGH] PRIORITY:", out)
+            self.assertIn("[GAP] inaccessible", out)
+            self.assertIn("HIGH=1 REVIEW=1 INFO=1", out)
+            self.assertIn("status=2", out)
+            self.assertNotIn("CALLED:auth", out)
+            self.assertNotIn("CALLED:binaries", out)
+            if not verbose:
+                self.assertIn("INFO lines hidden: 1", out)
+
+    def test_standard_profile_displays_info_by_default(self):
+        (self.proc / "1").mkdir()
+        out = self.run_scan('main --level 2 --no-color; echo "status=$?"',
+                            self.profile_prelude() + '\nscan_processes() { finding INFO CONTEXT details; }')
+        self.assertIn("[INFO] CONTEXT: details", out)
+        self.assertNotIn("INFO lines hidden", out)
+        self.assertIn("status=1", out)
+
+    def test_home_scripts_are_not_read_below_level_three(self):
+        self.file("etc/passwd", "oraauto:x:1000:1000::/home/oraauto:/bin/bash\n")
+        scripts = ("kapic/automatization/svn_root/trunk/TestDBs/automatization/enviro-steps/91-roll_to_timestamp.sh",
+                   "weber/automatization/steps/78-add_tns_alias_for_source_db.sh")
+        for script in scripts:
+            self.file(f"home/oraauto/{script}", "#!/bin/sh\nexit 0\n", executable=True)
+        self.file("home/oraauto/.ssh/.sd").write_bytes(b"\x7fELF\0")
+        self.file("tmp/.q").write_bytes(b"\x7fELF\0")
+        prelude = r'''
+od() {
+    for argument in "$@"; do
+        case $argument in */home/oraauto/*)
+            case $argument in */.ssh/*) ;; *) echo FORBIDDEN_HOME_READ; return 1 ;; esac ;;
+        esac
+    done
+    command od "$@"
+}
+'''
+        for level in (1, 2):
+            out = self.run_scan(f"SCAN_LEVEL={level}; scan_staging_files", prelude)
+            self.assertNotIn("FORBIDDEN_HOME_READ", out)
+            for script in scripts:
+                self.assertNotIn(script, out)
+            self.assertIn("SSH_NONSTANDARD_ENTRY: /home/oraauto/.ssh/.sd", out)
+            self.assertIn("STAGING_FILE: /home/oraauto/.ssh/.sd", out)
+            self.assertEqual("STAGING_FILE: /tmp/.q" in out, level == 2)
+        out = self.run_scan("SCAN_LEVEL=3; scan_staging_files")
+        for script in scripts:
+            self.assertIn(f"STAGING_FILE: /home/oraauto/{script}", out)
+
+    def test_quick_units_avoid_vendor_inventory_and_alias_ownership_queries(self):
+        target = self.file("usr/lib/systemd/system/vendor.service", "[Service]\nExecStart=/tmp/job\n")
+        self.file("etc/systemd/system/local.service", "[Service]\nExecStart=/bin/true\n")
+        link = self.root / "etc/systemd/system/wanted.target.wants/vendor.service"
+        link.parent.mkdir()
+        link.symlink_to(target)
+        (self.root / "etc/systemd/system/local-link.service").symlink_to(target)
+        prelude = 'ownership() { echo "OWNERSHIP:$1"; OWNER_STATUS=owned; }; recent() { echo "RECENCY:$1"; return 1; }'
+        out = self.run_scan("SCAN_LEVEL=1; scan_units", prelude)
+        self.assertIn("OWNERSHIP:/etc/systemd/system/local.service", out)
+        self.assertIn("OWNERSHIP:/etc/systemd/system/local-link.service", out)
+        self.assertNotIn("OWNERSHIP:/usr/lib/systemd/system/vendor.service", out)
+        self.assertNotIn("OWNERSHIP:/etc/systemd/system/wanted.target.wants/vendor.service", out)
+        self.assertNotIn("RECENCY:", out)
+        self.assertIn("PERSIST_CONTENT: /etc/systemd/system/wanted.target.wants/vendor.service", out)
+        out = self.run_scan("SCAN_LEVEL=2; scan_units", prelude)
+        self.assertIn("OWNERSHIP:/usr/lib/systemd/system/vendor.service", out)
+        self.assertIn("OWNERSHIP:/etc/systemd/system/wanted.target.wants/vendor.service", out)
+        self.assertIn("RECENCY:", out)
+
+    def test_quick_persistence_skips_provenance_and_recency_work(self):
+        self.file("etc/cron.d/job", "* * * * * root /tmp/job\n")
+        prelude = 'ownership() { echo OWNERSHIP_CALLED; OWNER_STATUS=owned; }; recent() { echo RECENCY_CALLED; return 1; }'
+        out = self.run_scan('SCAN_LEVEL=1; inspect_persistence "$ROOT/etc/cron.d/job"', prelude)
+        self.assertIn("PERSIST_CONTENT", out)
+        self.assertNotIn("OWNERSHIP_CALLED", out)
+        self.assertNotIn("RECENCY_CALLED", out)
+        out = self.run_scan('SCAN_LEVEL=2; inspect_persistence "$ROOT/etc/cron.d/job"', prelude)
+        self.assertIn("OWNERSHIP_CALLED", out)
+        self.assertIn("RECENCY_CALLED", out)
+
+    def test_quick_processes_skip_recency_work(self):
+        self.process(100, "worker", "/usr/bin/worker", ["worker"])
+        prelude = 'recent() { echo RECENCY_CALLED; return 1; }'
+        out = self.run_scan("SCAN_LEVEL=1; scan_processes", prelude)
+        self.assertNotIn("RECENCY_CALLED", out)
+        out = self.run_scan("SCAN_LEVEL=2; scan_processes", prelude)
+        self.assertIn("RECENCY_CALLED", out)
+
+    def test_level_and_verbosity_forwarded_over_ssh(self):
+        out = self.run_scan('main -h server --level standard --verbose --no-color; echo "status=$?"',
+                            'ssh() { printf "arg=<%s>\\n" "$@"; cat > /dev/null; return 20; }')
+        self.assertIn("--level 2 --verbose>", out)
+        self.assertIn("status=0", out)
+
+    def test_invalid_level_is_rejected_before_ssh(self):
+        out = self.run_scan('main -h server --level "2;invalid" 2>/dev/null; echo "status=$?"',
+                            'ssh() { echo MUST_NOT_CONNECT; }')
+        self.assertIn("status=64", out)
+        self.assertNotIn("MUST_NOT_CONNECT", out)
 
 
 if __name__ == "__main__":

@@ -2,11 +2,14 @@
 # Combotux: read-only Linux compromise triage. Bash 3.2+; no cleanup.
 # No set -e: inaccessible files and disappearing processes are normal here.
 
-VERSION=0.4.0
+VERSION=0.5.0
 ROOT=
 PROC=/proc
 RECENT_DAYS=7
 DEEP=0
+SCAN_LEVEL=1
+VERBOSE=0
+SUPPRESSED_INFO=0
 COLOR=auto
 FINDINGS=0
 HIGH=0
@@ -33,9 +36,11 @@ RED= YELLOW= CYAN= RESET=
 usage() {
     printf '%s\n' 'Combotux — read-only Linux compromise triage
 Usage: bash combotux.sh [options]
+  --level N         1/quick (default), 2/standard, 3/full
+  -v, --verbose     Show INFO findings at level 1 (always shown at levels 2–3)
   --days N          Recent-file/auth window in days (default: 7; 1–3650)
   --auth-limit N    Maximum displayed auth events and rows per summary (200)
-  --deep            Also inspect executable regular files throughout /usr
+  --deep            Alias for --level 3 (full homes and /usr/library inventory)
   --color MODE      auto (default), always, never; NO_COLOR disables auto color
   --no-color        Plain output
   -h, --host HOST   Scan HOST over SSH (also accepts user@host or SSH aliases)
@@ -67,6 +72,10 @@ finding() {
         REVIEW) REVIEW=$((REVIEW + 1)); color=$YELLOW ;;
         INFO) INFO=$((INFO + 1)) ;;
     esac
+    if [ "$level" = INFO ] && [ "$SCAN_LEVEL" -eq 1 ] && [ "$VERBOSE" -eq 0 ]; then
+        SUPPRESSED_INFO=$((SUPPRESSED_INFO + 1))
+        return 0
+    fi
     printf '%s' "$color"
     safe_line "[$level] $rule: $*"
     printf '%s' "$RESET"
@@ -648,7 +657,7 @@ scan_processes() {
             *' (deleted)') finding REVIEW PROC_DELETED_EXE "$context (also common after upgrades)" ;;
         esac
         case $exe in /memfd:*|memfd:*) finding HIGH PROC_MEMFD "$context" ;; esac
-        if recent "$dir/exe"; then finding INFO PROC_RECENT_EXE "$context $RECENCY"; fi
+        if [ "$SCAN_LEVEL" -ge 2 ] && recent "$dir/exe"; then finding INFO PROC_RECENT_EXE "$context $RECENCY"; fi
         # Inspect script arguments too: /proc/PID/exe may just be /bin/bash/python.
         # Do not print full arguments, which often contain credentials.
         if [ -r "$dir/cmdline" ]; then
@@ -686,7 +695,7 @@ inspect_text() {
 }
 
 inspect_unit() {
-    local file=$1 path=${1#"$ROOT"} target resolved
+    local file=$1 path=${1#"$ROOT"} target resolved query_ownership=1
     walk_ok "$file" || return
     UNITS=$((UNITS + 1))
     if [ -L "$file" ]; then
@@ -697,12 +706,19 @@ inspect_unit() {
         if [ ! -f "$file" ]; then finding INFO UNIT_BROKEN_LINK "$path -> $target"; return; fi
     fi
     [ -f "$file" ] || return
-    ownership "$path"
-    case $OWNER_STATUS in
-        unowned) finding REVIEW UNIT_UNOWNED "$path (administrator-created units and enablement links are common)" ;;
-        unknown) [ "$PKG" = none ] || gap "Package ownership unknown: $path" ;;
-    esac
-    if recent "$file"; then finding INFO UNIT_RECENT "$path $RECENCY"; fi
+    # Quick mode still checks linked content/targets, without querying every
+    # enablement alias. Standalone local links retain provenance checks.
+    if [ "$SCAN_LEVEL" -eq 1 ] && [ -L "$file" ]; then
+        case $path in *.wants/*|*.requires/*|*.upholds/*) query_ownership=0 ;; esac
+    fi
+    if [ "$query_ownership" -eq 1 ]; then
+        ownership "$path"
+        case $OWNER_STATUS in
+            unowned) finding REVIEW UNIT_UNOWNED "$path (administrator-created units and enablement links are common)" ;;
+            unknown) [ "$PKG" = none ] || gap "Package ownership unknown: $path" ;;
+        esac
+    fi
+    if [ "$SCAN_LEVEL" -ge 2 ] && recent "$file"; then finding INFO UNIT_RECENT "$path $RECENCY"; fi
     case $path in *.timer) finding INFO UNIT_TIMER "$path (timer present; not necessarily enabled)" ;; esac
     inspect_text "$file" "$path"
 }
@@ -722,6 +738,9 @@ scan_units() {
         /usr/local/lib/systemd/system-generators /usr/local/lib/systemd/user-generators \
         /usr/lib/systemd/system-generators /usr/lib/systemd/user-generators \
         /lib/systemd/system-generators /lib/systemd/user-generators; do
+        if [ "$SCAN_LEVEL" -eq 1 ]; then
+            case $dir in /usr/lib/*|/lib/*) continue ;; esac
+        fi
         [ -d "$ROOT$dir" ] || continue
         canonical=$(readlink -f -- "$ROOT$dir" 2>/dev/null)
         case $seen in *"|$canonical|"*) continue ;; esac
@@ -748,12 +767,14 @@ inspect_persistence() {
     local file=$1 path=${1#"$ROOT"}
     walk_ok "$file" || return
     [ -f "$file" ] || return
-    ownership "$path"
-    case $OWNER_STATUS in
-        unowned) finding INFO PERSIST_UNOWNED "$path (local configuration is often unowned)" ;;
-        unknown) [ "$PKG" = none ] || gap "Package ownership unknown: $path" ;;
-    esac
-    if recent "$file"; then finding INFO PERSIST_RECENT "$path $RECENCY"; fi
+    if [ "$SCAN_LEVEL" -ge 2 ]; then
+        ownership "$path"
+        case $OWNER_STATUS in
+            unowned) finding INFO PERSIST_UNOWNED "$path (local configuration is often unowned)" ;;
+            unknown) [ "$PKG" = none ] || gap "Package ownership unknown: $path" ;;
+        esac
+        if recent "$file"; then finding INFO PERSIST_RECENT "$path $RECENCY"; fi
+    fi
     inspect_text "$file" "$path"
 }
 
@@ -837,14 +858,26 @@ inspect_staging_entry() {
 
 scan_staging_files() {
     section 'Staging and home file sweep'
-    local dirs=(/tmp /var/tmp /dev/shm /run/shm /home /root)
+    local dirs=() homes=(/root)
     local dir file name home unused canonical previous skip location relative
     local visited=()
+    if [ "$SCAN_LEVEL" -ge 2 ]; then dirs=(/tmp /var/tmp /dev/shm /run/shm); fi
+    if [ "$SCAN_LEVEL" -ge 3 ]; then dirs[${#dirs[@]}]=/home; fi
+    # Discover ordinary home locations without recursively walking their trees.
+    for home in "$ROOT"/home/* "$ROOT"/home/.[!.]* "$ROOT"/home/..?*; do
+        [ -d "$home" ] || continue
+        homes[${#homes[@]}]=${home#"$ROOT"}
+    done
     if [ -r "$ROOT/etc/passwd" ]; then
         while IFS=: read -r name unused unused unused unused home unused; do
-            case $home in /*) dirs[${#dirs[@]}]=$home ;; esac
+            case $home in /*) homes[${#homes[@]}]=$home ;; esac
         done < "$ROOT/etc/passwd"
     else gap 'Local passwd file unavailable; custom home directories cannot be enumerated.'; fi
+    for home in "${homes[@]}"; do
+        case $home in /|/proc|/proc/*|/sys|/sys/*|/dev|/run) continue ;; esac
+        if [ "$SCAN_LEVEL" -ge 3 ]; then dirs[${#dirs[@]}]=$home
+        else dirs[${#dirs[@]}]=$home/.ssh; fi
+    done
     for dir in "${dirs[@]}"; do
         [ -d "$ROOT$dir" ] || continue
         canonical=$(readlink -f -- "$ROOT$dir" 2>/dev/null)
@@ -861,6 +894,7 @@ scan_staging_files() {
         visited[${#visited[@]}]=$canonical
         location=home
         case $dir in /tmp|/var/tmp|/dev/shm|/run/shm) location=temporary ;; esac
+        case $dir in */.ssh) location=ssh ;; esac
         safe_line "Sweeping $dir ($location)"
         while IFS= read -r -d '' file; do
             relative=${file#"$ROOT$dir/"}
@@ -868,6 +902,7 @@ scan_staging_files() {
         done < <(walk "$ROOT$dir/" -print0)
     done
     safe_line "Staging/home regular files inspected: $STAGING_FILES (first four bytes only; symlink targets not opened)."
+    if [ "$SCAN_LEVEL" -lt 3 ]; then safe_line 'Recursive home sweep omitted by scan level; use --level 3 to include general home files.'; fi
     safe_line 'Home enumeration uses /home, /root and local passwd homes; / and virtual filesystem placeholder homes are excluded.'
 }
 
@@ -1255,9 +1290,9 @@ run_remote() {
     # exit 1 must not be mistaken for a scan that successfully found issues.
     # bash -s also handles large scripts on older Bash versions where sourcing
     # a pipe can stop after a short read. Worker exit mapping is in our footer.
-    command="bash -s -- --ssh-worker --days $RECENT_DAYS --color $color"
+    command="bash -s -- --ssh-worker --days $RECENT_DAYS --color $color --level $SCAN_LEVEL"
     [ "$AUTH_LIMIT" -eq 200 ] || command="$command --auth-limit $AUTH_LIMIT"
-    [ "$DEEP" -eq 0 ] || command="$command --deep"
+    [ "$VERBOSE" -eq 0 ] || command="$command --verbose"
     [ "$use_sudo" -eq 0 ] || command="sudo -n $command"
     trap 'printf "\nSSH scan interrupted; results incomplete.\n" >&2; exit 2' INT TERM
     for host in "${hosts[@]}"; do
@@ -1305,6 +1340,14 @@ main() {
                 case $option in -h|--host) mode=host ;; *) mode=fleet ;; esac
                 input=$1; shift ;;
             --sudo) use_sudo=1 ;;
+            --level)
+                [ "$#" -gt 0 ] || { usage >&2; return 64; }
+                case $1 in
+                    1|quick) SCAN_LEVEL=1 ;; 2|standard) SCAN_LEVEL=2 ;; 3|full) SCAN_LEVEL=3 ;;
+                    *) printf 'Invalid --level (use 1/quick, 2/standard, or 3/full).\n' >&2; return 64 ;;
+                esac
+                shift ;;
+            -v|--verbose) VERBOSE=1 ;;
             --auth-limit)
                 [ "$#" -gt 0 ] || { usage >&2; return 64; }
                 case $1 in ''|*[!0-9]*|0*) printf 'Invalid --auth-limit value\n' >&2; return 64 ;; esac
@@ -1315,7 +1358,7 @@ main() {
                 case $1 in ''|*[!0-9]*|0*) printf 'Invalid --days value\n' >&2; return 64 ;; esac
                 [ "${#1}" -le 4 ] && [ "$1" -le 3650 ] || { printf 'Invalid --days value\n' >&2; return 64; }
                 RECENT_DAYS=$1; shift ;;
-            --deep) DEEP=1 ;;
+            --deep) SCAN_LEVEL=3 ;;
             --no-color) COLOR=never ;;
             --color)
                 [ "$#" -gt 0 ] || { usage >&2; return 64; }
@@ -1324,6 +1367,7 @@ main() {
             *) safe_line "Unknown option: $option" >&2; return 64 ;;
         esac
     done
+    DEEP=0; [ "$SCAN_LEVEL" -lt 3 ] || DEEP=1
     export LC_ALL=C
     # Never use the working directory or a caller-provided PATH for utilities.
     PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
@@ -1341,6 +1385,11 @@ main() {
     [ ! -f "${BASH_SOURCE[0]}" ] || SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
     trap 'printf "\nScan interrupted; results incomplete.\n" >&2; exit 2' INT TERM
     printf 'Combotux %s — read-only Linux triage\n' "$VERSION"
+    case $SCAN_LEVEL in
+        1) safe_line 'Scan level: 1 (quick); local/runtime units and SSH files; no auth history, temporary/general home sweep or OS executable inventory.' ;;
+        2) safe_line 'Scan level: 2 (standard); adds auth history, vendor units, temporary files and focused executable inventory; no general home sweep.' ;;
+        3) safe_line 'Scan level: 3 (full); includes recursive homes and the /usr/library executable inventory.' ;;
+    esac
     safe_line "Recent window: $RECENT_DAYS days; timestamps are Unix seconds."
     safe_line 'HIGH = priority review; REVIEW = unusual; INFO = context. None proves malware.'
     if [ "$EUID" -ne 0 ]; then gap 'Running without root: process, home and persistence visibility may be limited.'; fi
@@ -1348,13 +1397,14 @@ main() {
     if [ -d "$PROC/1" ]; then scan_processes; else gap 'procfs unavailable; process checks skipped.'; fi
     scan_network
     scan_ssh_configs
-    scan_login_auth
+    if [ "$SCAN_LEVEL" -ge 2 ]; then scan_login_auth; fi
     scan_units
     scan_persistence
     scan_staging_files
-    scan_binaries
+    if [ "$SCAN_LEVEL" -ge 2 ]; then scan_binaries; fi
     section 'Summary'
     safe_line "Findings: $FINDINGS (HIGH=$HIGH REVIEW=$REVIEW INFO=$INFO); coverage gaps: $GAPS"
+    if [ "$SUPPRESSED_INFO" -gt 0 ]; then safe_line "INFO lines hidden: $SUPPRESSED_INFO; use --verbose to display them. Counts and exit status include these findings."; fi
     safe_line "Inspected: $PROCESSES processes, $SOCKETS socket records, $SSH_CONFIGS SSH configs, $AUTH_SOURCES auth sources ($AUTH_EVENTS recent observations), $UNITS systemd entries, $STAGING_FILES staging/home files, $FILES executable files."
     safe_line 'No cleanup performed. Correlate findings with deployment history, logs and trusted evidence.'
     safe_line 'A live host can hide evidence; no findings does not establish that the host is clean.'
