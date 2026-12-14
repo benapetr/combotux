@@ -2,7 +2,7 @@
 # Combotux: read-only Linux compromise triage. Bash 3.2+; no cleanup.
 # No set -e: inaccessible files and disappearing processes are normal here.
 
-VERSION=0.2.0
+VERSION=0.3.0
 ROOT=
 PROC=/proc
 RECENT_DAYS=7
@@ -16,6 +16,12 @@ GAPS=0
 FILES=0
 PROCESSES=0
 UNITS=0
+SOCKETS=0
+SSH_CONFIGS=0
+STAGING_FILES=0
+USERS_LOADED=0
+USER_NAMES=()
+USER_HOMES=()
 PKG=none
 NOW=0
 RED= YELLOW= CYAN= RESET=
@@ -177,22 +183,445 @@ walk_ok() {
     return 0
 }
 
+load_users() {
+    [ "$USERS_LOADED" -eq 0 ] || return
+    local name uid home unused
+    USER_NAMES[0]=root
+    if [ -r "$ROOT/etc/passwd" ]; then
+        while IFS=: read -r name unused uid unused unused home unused; do
+            [[ $uid =~ ^[0-9]+$ ]] || continue
+            [ "${#uid}" -le 10 ] || continue
+            # Use decimal indices, including passwd records with leading zeros.
+            uid=$((10#$uid))
+            USER_NAMES[$uid]=$name; USER_HOMES[$uid]=$home
+        done < "$ROOT/etc/passwd"
+    fi
+    USERS_LOADED=1
+}
+
+read_identity() {
+    local dir=$1 key rest
+    R_COMM= R_ARGV0= R_EXE= R_UID='?' R_PPID='?' R_STATE=
+    if [ -r "$dir/status" ]; then
+        while read -r key rest; do
+            case $key in
+                Uid:) R_UID=${rest%%[[:space:]]*} ;;
+                PPid:) R_PPID=${rest%%[[:space:]]*} ;;
+                State:) R_STATE=$rest ;;
+            esac
+        done < "$dir/status"
+    fi
+    IFS= read -r R_COMM 2>/dev/null < "$dir/comm"
+    R_EXE=$(readlink -- "$dir/exe" 2>/dev/null)
+    IFS= read -r -d '' R_ARGV0 2>/dev/null < "$dir/cmdline"
+    R_USER='?'; R_HOME=
+    if [[ $R_UID =~ ^[0-9]+$ ]]; then
+        R_USER=${USER_NAMES[$((10#$R_UID))]:-unknown}
+        R_HOME=${USER_HOMES[$((10#$R_UID))]}
+    fi
+}
+
+is_interpreter() {
+    case $1 in sh|bash|dash|ash|zsh|ksh|perl*|python*|ruby*|php*|node|nodejs|lua*|tclsh*|java) return 0 ;; esac
+    return 1
+}
+
+assess_identity() {
+    local pid=$1 comm=$2 argv0=$3 exe=$4 uid=$5 ppid=$6 emit=$7
+    local base=${exe##*/} comm_name argv_name mismatch= name paths parent user deviations level alias_path alias_ok=0
+    IDENTITY_SUSPICIOUS=0
+    [ -n "$exe" ] || return
+    comm_name=${comm%% *}; comm_name=${comm_name%:}
+    argv_name=${argv0%% *}; argv_name=${argv_name##*/}; argv_name=${argv_name%:}
+    if [ -n "$argv_name" ]; then
+        for alias_path in "$argv0" "/usr/bin/$argv_name" "/bin/$argv_name" "/usr/sbin/$argv_name" "/sbin/$argv_name"; do
+            case $alias_path in /*)
+                if [ "$ROOT$alias_path" -ef "$PROC/$pid/exe" ]; then alias_ok=1; break; fi ;;
+            esac
+        done
+    fi
+    if [ -n "$comm_name" ] && [ "$comm_name" != "$base" ] && [ "$comm_name" != "${base:0:15}" ]; then mismatch=comm; fi
+    if [ "$alias_ok" -eq 1 ] && { [ "$comm_name" = "$argv_name" ] || [ "$comm_name" = "${argv_name:0:15}" ]; }; then mismatch=; fi
+    if [ -n "$argv_name" ] && [ "$argv_name" != "$base" ]; then
+        # A normal argv[0] symlink (sh -> dash, python -> python3) is not a disguise.
+        [ "$alias_ok" -eq 1 ] || mismatch="$mismatch argv0"
+    fi
+    if [ -n "$mismatch" ]; then
+        IDENTITY_SUSPICIOUS=1
+        [ "$emit" -eq 0 ] || finding REVIEW PROC_NAME_MISMATCH \
+            "pid=$pid uid=$uid comm=$comm argv0=$argv0 exe=$exe mismatch=$mismatch (titles, aliases and interpreter scripts can explain this)"
+    fi
+    # Deliberately small baseline. dbus has system/session variants, so only its
+    # path is constrained. UID/parent deviations are reviewable policy signals.
+    for name in "$comm_name" "$argv_name"; do
+        paths=; parent=1; user=0
+        case $name in
+            systemd-logind) paths=/usr/lib/systemd/systemd-logind:/lib/systemd/systemd-logind ;;
+            auditd) paths=/usr/sbin/auditd:/sbin/auditd ;;
+            rsyslogd) paths=/usr/sbin/rsyslogd:/sbin/rsyslogd ;;
+            redis-server) paths=/usr/bin/redis-server:/usr/sbin/redis-server; user=redis ;;
+            dbus-daemon) paths=/usr/bin/dbus-daemon:/bin/dbus-daemon; parent='*'; user='*' ;;
+            *) continue ;;
+        esac
+        deviations=; level=REVIEW
+        case :$paths: in *":$exe:"*) ;; *) deviations="exe outside expected paths=$paths"; level=HIGH ;; esac
+        if [ "$user" = 0 ] && [ "$uid" != 0 ]; then deviations="$deviations expected_uid=0"
+        elif [ "$user" != '*' ] && [ "$user" != 0 ] && [ "$R_USER" != "$user" ]; then deviations="$deviations expected_user=$user"; fi
+        if [ "$parent" != '*' ] && [ "$ppid" != "$parent" ]; then deviations="$deviations expected_ppid=$parent"; fi
+        if [ -n "$deviations" ]; then
+            IDENTITY_SUSPICIOUS=1
+            [ "$emit" -eq 0 ] || finding "$level" PROC_DAEMON_IDENTITY \
+                "pid=$pid daemon=$name uid=$uid user=$R_USER ppid=$ppid comm=$comm argv0=$argv0 exe=$exe: $deviations (compare local service policy)"
+        fi
+        [ "$comm_name" != "$argv_name" ] || break
+    done
+}
+
+socket_table() {
+    local file=$1 protocol=$2 little=$3
+    awk -v protocol="$protocol" -v little="$little" '
+    function hex(s, n,i) {
+        s=toupper(s); n=0
+        for(i=1;i<=length(s);i++) n=n*16+index("0123456789ABCDEF",substr(s,i,1))-1
+        return n
+    }
+    function normalize(s, out,i,j) {
+        s=toupper(s); out=""
+        if (!little) return s
+        for(i=1;i<=length(s);i+=8) for(j=6;j>=0;j-=2) out=out substr(s,i+j,2)
+        return out
+    }
+    function v4scope(s, a,b,c,d) {
+        a=hex(substr(s,1,2)); b=hex(substr(s,3,2)); c=hex(substr(s,5,2)); d=hex(substr(s,7,2))
+        if(a==0 && b==0 && c==0 && d==0) return "wildcard"
+        if(a==127) return "loopback"
+        if(a==0 || a==10 || a>=224 || (a==100 && b>=64 && b<=127) ||
+           (a==169 && b==254) || (a==172 && b>=16 && b<=31) ||
+           (a==192 && b==168) || (a==192 && b==0 && (c==0 || c==2)) ||
+           (a==192 && b==88 && c==99) || (a==198 && (b==18 || b==19)) ||
+           (a==198 && b==51 && c==100) || (a==203 && b==0 && c==113)) return "private/special"
+        return "public"
+    }
+    function scope(s) {
+        if(length(s)==8) return v4scope(s)
+        if(s=="00000000000000000000000000000000") return "wildcard"
+        if(s=="00000000000000000000000000000001") return "loopback"
+        if(substr(s,1,24)=="00000000000000000000FFFF") return v4scope(substr(s,25))
+        if(substr(s,1,1)!="2" && substr(s,1,1)!="3") return "private/special"
+        if(substr(s,1,8)=="20010DB8" || substr(s,1,12)=="200100020000" ||
+           substr(s,1,7)=="2001001" || substr(s,1,7)=="2001002") return "private/special"
+        return "public"
+    }
+    function address(s, out,i) {
+        if(length(s)==8) return hex(substr(s,1,2)) "." hex(substr(s,3,2)) "." hex(substr(s,5,2)) "." hex(substr(s,7,2))
+        out="["
+        for(i=1;i<=32;i+=4) out=out (i==1?"":":") tolower(substr(s,i,4))
+        return out "]"
+    }
+    NR==1 {if($2!="local_address") bad++; next}
+    {
+        split($2,l,":"); split($3,r,":")
+        width=(protocol ~ /6$/ ? 32 : 8)
+        if(length(l[1])!=width || length(r[1])!=width || length(l[2])!=4 || length(r[2])!=4 ||
+           l[1] r[1] l[2] r[2] $4 $7 ~ /[^0-9a-fA-F]/ || $8 !~ /^[0-9]+$/ || $10 !~ /^[0-9]+$/) {bad++; next}
+        localhex=normalize(l[1]); remotehex=normalize(r[1]); ls=scope(localhex); rs=scope(remotehex)
+        state=toupper($4); retries=hex($7); remoteport=hex(r[2])
+        if(protocol ~ /^tcp/) relevant=((state=="01" || state=="02") && rs=="public") || (state=="0A" && (ls=="wildcard" || ls=="loopback"))
+        else relevant=(remoteport!=0 && rs=="public") || (remoteport==0 && (ls=="wildcard" || ls=="loopback"))
+        if(relevant) print protocol "|" $10 "|" state "|" address(localhex) ":" hex(l[2]) "|" address(remotehex) ":" remoteport "|" ls "|" rs "|" retries "|" $8
+        total++
+    }
+    END {if(NR==0) bad++; print "COUNT|" total+0; if(bad) print "BAD|" bad}
+    ' "$file"
+}
+
+socket_owners() {
+    local dir fd link pid missing=0
+    for dir in "$PROC"/[0-9]*; do
+        [ -d "$dir" ] || continue
+        pid=${dir##*/}
+        if [ ! -r "$dir/fd" ] || [ ! -x "$dir/fd" ]; then
+            [ ! -d "$dir" ] || missing=$((missing + 1))
+            continue
+        fi
+        for fd in "$dir"/fd/*; do
+            [ -L "$fd" ] || continue
+            link=$(readlink -- "$fd" 2>/dev/null)
+            case $link in socket:\[*\])
+                link=${link#socket:[}; link=${link%]}
+                [[ $link =~ ^[0-9]+$ ]] && printf 'OWNER|%s|%s\n' "$link" "$pid" ;;
+            esac
+        done
+    done
+    printf 'FDGAP|%s\n' "$missing"
+}
+
+scan_network() {
+    section 'Network sockets (procfs snapshot)'
+    load_users
+    local protocol file rows= part little word
+    local kind inode state local_address remote_address local_scope remote_scope retries socket_uid pid
+    local context exe base risk ownership_state unmatched=0 unknown_ownership=0 selected=0
+    local contexts=() risks=() owner_states=()
+    word=$(printf '\001\000' | od -An -tu2 | tr -d '[:space:]')
+    case $word in 1) little=1 ;; 256) little=0 ;; *) gap 'Cannot determine procfs address byte order.'; return ;; esac
+    for protocol in tcp tcp6 udp udp6; do
+        file=$PROC/net/$protocol
+        # IPv6 may be disabled or compiled out; IPv4 TCP/UDP are expected.
+        if [ ! -e "$file" ] && [[ $protocol == *6 ]]; then continue; fi
+        if [ ! -r "$file" ]; then gap "Cannot read socket table: $file"; continue; fi
+        part=$(socket_table "$file" "$protocol" "$little") || { gap "Cannot parse socket table: $file"; continue; }
+        rows="$rows$part"$'\n'
+    done
+    while IFS='|' read -r kind inode state local_address remote_address local_scope remote_scope retries socket_uid pid; do
+        case $kind in
+            COUNT) SOCKETS=$((SOCKETS + inode)); continue ;;
+            BAD) gap "$inode malformed socket-table records skipped."; continue ;;
+            FDGAP) [ "$inode" -eq 0 ] || gap "Cannot enumerate fd directories for $inode live processes; socket attribution limited."; continue ;;
+            tcp|tcp6|udp|udp6) ;; *) continue ;;
+        esac
+        selected=$((selected + 1))
+        if [ "$pid" = '?' ]; then
+            context="pid=? uid=$socket_uid exe=? ownership=unknown"; risk=0; ownership_state=unknown
+            unmatched=$((unmatched + 1))
+        else
+            if [ -z "${contexts[$pid]}" ]; then
+                read_identity "$PROC/$pid"; exe=${R_EXE% (deleted)}; base=${exe##*/}
+                assess_identity "$pid" "$R_COMM" "$R_ARGV0" "$exe" "$R_UID" "$R_PPID" 0
+                risk=$IDENTITY_SUSPICIOUS
+                case $R_COMM:$R_ARGV0 in \[*\]*:*|*:\[*\]*) risk=1 ;; esac
+                risky_path "$exe" && risk=1
+                case $exe in */.*|/memfd:*|memfd:*) risk=1 ;; esac
+                if [ -n "$exe" ]; then ownership "$exe"; else OWNER_STATUS=unknown; fi
+                owner_states[$pid]=$OWNER_STATUS
+                [ "$OWNER_STATUS" != unowned ] || risk=1
+                if [ "$base" = ssh ] || is_interpreter "$base"; then risk=1; fi
+                contexts[$pid]="pid=$pid uid=$R_UID user=$R_USER comm=$R_COMM exe=$R_EXE ownership=$OWNER_STATUS"
+                risks[$pid]=$risk
+                if [ "$OWNER_STATUS" = unknown ] && [ "$PKG" != none ]; then unknown_ownership=$((unknown_ownership + 1)); fi
+            fi
+            context=${contexts[$pid]}; risk=${risks[$pid]}; ownership_state=${owner_states[$pid]}
+        fi
+        context="$kind local=$local_address peer=$remote_address inode=$inode $context"
+        if [ "$kind" = tcp ] || [ "$kind" = tcp6 ]; then
+            case $state in
+                01)
+                    if [ "$risk" -eq 1 ]; then finding HIGH NET_PUBLIC_PEER "$context (established public peer; possibly outbound; direction unconfirmed)"
+                    else finding REVIEW NET_PUBLIC_PEER "$context (established public peer; possibly outbound; direction unconfirmed)"; fi ;;
+                02) finding REVIEW NET_SYN_SENT "$context retransmits=$retries (SYN-SENT; single snapshot, firewall blocking is not established)" ;;
+                0A)
+                    if [ "$risk" -eq 1 ]; then finding REVIEW NET_SUSPICIOUS_LISTENER "$context scope=$local_scope (listener with unusual identity, executable or ownership)"
+                    elif [ "$pid" = '?' ] || [ "$ownership_state" = unknown ]; then finding INFO NET_LISTENER_UNATTRIBUTED "$context scope=$local_scope (listener ownership not established)"; fi ;;
+            esac
+        elif [ "$remote_scope" = public ]; then
+            finding REVIEW NET_UDP_PUBLIC "$context (UDP public peer; no TCP-style establishment or direction inferred)"
+        elif [ "$risk" -eq 1 ]; then
+            finding REVIEW NET_SUSPICIOUS_LISTENER "$context scope=$local_scope (UDP bound socket with unusual owner)"
+        elif [ "$pid" = '?' ] || [ "$ownership_state" = unknown ]; then
+            finding INFO NET_LISTENER_UNATTRIBUTED "$context scope=$local_scope (UDP bound socket ownership not established)"
+        fi
+    done < <(
+        { printf '%s' "$rows"; socket_owners; } | awk -F'|' '
+            $1=="OWNER" {if(!seen[$2 SUBSEP $3]++) owners[$2]=owners[$2] " " $3; next}
+            $1=="COUNT" || $1=="BAD" || $1=="FDGAP" {print; next}
+            NF>=9 {records[++n]=$0; inodes[n]=$2}
+            END {for(i=1;i<=n;i++) {
+                if(owners[inodes[i]]=="") print records[i] "|?"
+                else {count=split(owners[inodes[i]],p," "); for(j=1;j<=count;j++) if(p[j]!="") print records[i] "|" p[j]}
+            }}'
+    )
+    [ "$unmatched" -eq 0 ] || gap "$unmatched selected socket records could not be mapped to a PID (races, permissions or another network namespace)."
+    [ "$unknown_ownership" -eq 0 ] || gap "Package ownership unknown for $unknown_ownership network process executables."
+    safe_line "Socket records inspected: $SOCKETS; selected socket/owner records: $selected"
+    safe_line 'Only the current network namespace is inspected; SYN-SENT/retransmits are a snapshot, not a traffic history.'
+}
+
+check_ssh_process() {
+    local dir=$1 pid=$2 exe=$3 home=$4 arg opts flag value pending= flags= first=1 destination_seen=0
+    [ "${exe##*/}" = ssh ] || return
+    [ -r "$dir/cmdline" ] || { gap "Cannot inspect SSH flags: pid=$pid"; return; }
+    while IFS= read -r -d '' arg; do
+        if [ "$first" -eq 1 ]; then first=0; continue; fi
+        if [ -n "$pending" ]; then flag=$pending; value=$arg; pending=
+        else
+            case $arg in
+                --) break ;;
+                -?*) opts=${arg#-} ;;
+                *) if [ "$destination_seen" -eq 0 ]; then destination_seen=1; continue; else break; fi ;;
+            esac
+            while [ -n "$opts" ]; do
+                flag=${opts:0:1}; opts=${opts:1}; value=
+                case $flag in
+                    N|A) case " $flags " in *" -$flag "*) ;; *) flags="$flags -$flag" ;; esac ;;
+                    B|b|c|D|E|e|F|I|i|J|L|l|m|O|o|P|p|Q|R|S|W|w)
+                        if [ -z "$opts" ]; then pending=$flag; else value=$opts; fi
+                        opts=; break ;;
+                esac
+            done
+            [ -z "$pending" ] || continue
+        fi
+        case $flag in
+            D|R|L|w) case " $flags " in *" -$flag "*) ;; *) flags="$flags -$flag" ;; esac ;;
+            F) if [ "$value" != /etc/ssh/ssh_config ] && { [ -z "$home" ] || [ "$value" != "$home/.ssh/config" ]; }; then
+                   case " $flags " in *' -F(non-default) '*) ;; *) flags="$flags -F(non-default)" ;; esac
+               fi ;;
+            o)
+                value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
+                value=${value#"${value%%[![:space:]]*}"}
+                value=${value%%=*}; value=${value%%[[:space:]]*}
+                case $value in proxycommand|remoteforward|dynamicforward|localforward|localcommand|forwardagent)
+                    case " $flags " in *" -o$value "*) ;; *) flags="$flags -o$value" ;; esac ;;
+                esac ;;
+        esac
+    done < "$dir/cmdline"
+    [ -z "$flags" ] || finding REVIEW SSH_PROCESS_FLAGS "pid=$pid exe=$exe flags=${flags# } (values redacted; legitimate tunnels/agent forwarding are common)"
+}
+
+ssh_config_records() {
+    local file=$1 kind=$2
+    # A small lexer, not a shell: quotes/backslashes are read as data. Include
+    # operands are the only arbitrary values returned; commands are redacted.
+    head -c 262144 -- "$file" 2>/dev/null | awk -v kind="$kind" '
+    function tokenize(s, a, i,c,q,esc,n,word,active) {
+        for(i in a) delete a[i]
+        n=0; word=""; q=""; esc=0; active=0
+        for(i=1;i<=length(s);i++) {
+            c=substr(s,i,1)
+            if(esc) {word=word c; esc=0; active=1; continue}
+            if(c=="\\") {esc=1; continue}
+            if(q!="") {if(c==q) q=""; else word=word c; active=1; continue}
+            if(c=="\"" || c==sprintf("%c",39)) {q=c; active=1; continue}
+            if(c=="#") break
+            if(c ~ /[[:space:]]/ || ((n==0 || (n==1 && !active)) && c=="=")) {
+                if(active) {a[++n]=word; word=""; active=0}
+                continue
+            }
+            word=word c; active=1
+        }
+        if(q!="" || esc) return -1
+        if(active) a[++n]=word
+        return n
+    }
+    {
+        n=tokenize($0,t); if(n<0) {print "ERROR|" NR "|unterminated quote or continuation"; next}
+        if(n==0) next
+        key=tolower(t[1])
+        # Also accept Keyword = value with whitespace around the equals sign.
+        start=2; if(t[start]=="=") start++
+        if(key=="include") {
+            if(n<start) print "ERROR|" NR "|Include without a path"
+            for(i=start;i<=n;i++) {
+                if(t[i] ~ /\|/) print "ERROR|" NR "|unsupported delimiter in Include path"
+                else print "INCLUDE|" NR "|" t[i]
+            }
+        } else if(kind=="client" && (key=="remoteforward" || key=="dynamicforward" || key=="localforward" || key=="proxycommand" || key=="localcommand" || key=="forwardagent")) {
+            if(n<start) {print "ERROR|" NR "|directive without a value"; next}
+            print "DIRECTIVE|" NR "|" key "|values redacted"
+        } else if(kind=="server" && (key=="authorizedkeysfile" || key=="authorizedkeyscommand" || key=="match" || key=="permitrootlogin" || key=="gatewayports")) {
+            if(n<start) {print "ERROR|" NR "|directive without a value"; next}
+            value="values redacted"
+            v=tolower(t[start])
+            if(key=="permitrootlogin" && (v=="yes" || v=="no" || v=="prohibit-password" || v=="without-password" || v=="forced-commands-only")) value=v
+            if(key=="gatewayports" && (v=="yes" || v=="no" || v=="clientspecified")) value=v
+            print "DIRECTIVE|" NR "|" key "|" value
+        }
+    }'
+}
+
+inspect_ssh_config() {
+    local file=$1 kind=$2 home=$3 depth=$4 canonical signature previous records type line key value
+    local pattern include base size rule level=REVIEW label=${1#"$ROOT"}
+    [ -f "$file" ] || return
+    [ -r "$file" ] || { gap "Cannot read SSH configuration: $label"; return; }
+    [ "$depth" -lt 16 ] || { gap "SSH Include depth limit reached: $label"; return; }
+    canonical=$(readlink -f -- "$file" 2>/dev/null)
+    [ -n "$canonical" ] || { gap "Cannot resolve SSH configuration: $label"; return; }
+    for previous in "${SSH_STACK[@]}"; do
+        [ "$previous" != "$canonical" ] || { gap "SSH Include cycle: $label"; return; }
+    done
+    signature=$kind:$home:$canonical
+    for previous in "${SSH_VISITED[@]}"; do [ "$previous" != "$signature" ] || return; done
+    SSH_VISITED[${#SSH_VISITED[@]}]=$signature
+    SSH_STACK[$depth]=$canonical
+    SSH_CONFIGS=$((SSH_CONFIGS + 1))
+    size=$(stat -L -c %s -- "$file" 2>/dev/null)
+    if [[ $size =~ ^[0-9]+$ ]] && [ "$size" -gt 262144 ]; then gap "Only first 256 KiB of SSH configuration inspected: $label"; fi
+    records=$(set -o pipefail; ssh_config_records "$file" "$kind") || gap "Could not fully read SSH configuration: $label"
+    while IFS='|' read -r type line key value; do
+        case $type in
+            ERROR) gap "$label:$line: $key" ;;
+            DIRECTIVE)
+                level=REVIEW
+                case $key in match) level=INFO ;; permitrootlogin|gatewayports) [ "$value" != no ] || level=INFO ;; esac
+                rule=SSH_CLIENT_CONFIG; [ "$kind" != server ] || rule=SSH_SERVER_CONFIG
+                finding "$level" "$rule" "$label:$line directive=$key $value (textual configuration; compare baseline and Match/Host context)" ;;
+            INCLUDE)
+                pattern=$key
+                # Shell, environment, and OpenSSH %-tokens are never evaluated.
+                # A delimiter in an operand cannot be represented in this parser.
+                case $pattern in *'%'*|*'$'*|*'`'*|*'|'*|'') gap "Unresolved SSH Include operand at $label:$line"; continue ;; esac
+                if [ -n "$value" ]; then gap "Unsupported SSH Include operand at $label:$line"; continue; fi
+                base=/etc/ssh
+                [ -z "$home" ] || base=$home/.ssh
+                case $pattern in
+                    '~/'*)
+                        if [ -z "$home" ]; then gap "Unresolved home in SSH Include at $label:$line"; continue; fi
+                        pattern=$home/${pattern#\~/} ;;
+                    '~'*) gap "Named-home SSH Include requires manual review at $label:$line"; continue ;;
+                    /*) ;;
+                    *) pattern=$base/$pattern ;;
+                esac
+                pattern=$ROOT$pattern
+                # Empty IFS preserves spaces; pathname expansion alone expands
+                # globs. Never eval an Include or run ssh/sshd to parse config.
+                local IFS=
+                for include in $pattern; do
+                    [ -f "$include" ] || continue
+                    inspect_ssh_config "$include" "$kind" "$home" "$((depth + 1))"
+                done
+                IFS=$' \t\n'
+                # No matches is valid OpenSSH behavior, and is not a scan gap.
+                ;;
+        esac
+    done <<< "$records"
+    unset 'SSH_STACK[depth]'
+}
+
+scan_ssh_configs() {
+    section 'SSH client and server configuration'
+    local SSH_VISITED=() SSH_STACK=() file directory name home unused
+    # Inspect matching files/drop-in directories as inventory even when not
+    # currently included. Reports deliberately make no effective-policy claim.
+    for file in "$ROOT"/etc/ssh/ssh_config* "$ROOT"/etc/ssh/sshd_config*; do
+        local kind=client
+        case ${file##*/} in sshd_config*) kind=server ;; esac
+        if [ -d "$file" ]; then
+            directory=$file
+            while IFS= read -r -d '' file; do
+                walk_ok "$file" || continue
+                inspect_ssh_config "$file" "$kind" '' 0
+            done < <(walk "$directory/" \( -type f -o -type l \) -print0)
+        else inspect_ssh_config "$file" "$kind" '' 0; fi
+    done
+    if [ -r "$ROOT/etc/passwd" ]; then
+        while IFS=: read -r name unused unused unused unused home unused; do
+            case $home in /*) inspect_ssh_config "$ROOT$home/.ssh/config" client "$home" 0 ;; esac
+        done < "$ROOT/etc/passwd"
+    fi
+    safe_line "SSH configuration files inspected: $SSH_CONFIGS; includes are followed statically without executing commands."
+}
+
 scan_processes() {
     section 'Processes'
-    local dir pid exe clean comm argv0 arg uid state context statline rest flags
+    load_users
+    local dir pid exe clean comm argv0 arg uid state context statline rest flags ppid
     local unreadable=0 gone=0
     for dir in "$PROC"/[0-9]*; do
         [ -d "$dir" ] || continue
         pid=${dir##*/}; [ "$pid" != "$$" ] || continue
         PROCESSES=$((PROCESSES + 1))
-        comm=; argv0=; uid='?'; state=
-        if [ -r "$dir/status" ]; then
-            while read -r arg rest; do
-                case $arg in Uid:) uid=${rest%%[[:space:]]*} ;; State:) state=$rest ;; esac
-            done < "$dir/status"
-        fi
-        IFS= read -r comm 2>/dev/null < "$dir/comm"
-        exe=$(readlink -- "$dir/exe" 2>/dev/null)
+        read_identity "$dir"
+        comm=$R_COMM; argv0=$R_ARGV0; exe=$R_EXE; uid=$R_UID; state=$R_STATE; ppid=$R_PPID
         if [ -z "$exe" ]; then
             [ -d "$dir" ] || { gone=$((gone + 1)); continue; }
             # PF_KTHREAD (0x00200000) is positive kernel-thread evidence.
@@ -203,8 +632,9 @@ scan_processes() {
             unreadable=$((unreadable + 1)); continue
         fi
         clean=${exe% (deleted)}
-        IFS= read -r -d '' argv0 2>/dev/null < "$dir/cmdline"
-        context="pid=$pid uid=$uid comm=$comm argv0=$argv0 exe=$exe"
+        context="pid=$pid uid=$uid user=$R_USER ppid=$ppid comm=$comm argv0=$argv0 exe=$exe"
+        assess_identity "$pid" "$comm" "$argv0" "$clean" "$uid" "$ppid" 1
+        check_ssh_process "$dir" "$pid" "$clean" "$R_HOME"
         case $comm:$argv0 in
             \[*\]*:*|*:\[*\]*) finding HIGH PROC_KERNEL_DISGUISE "$context (userspace executable with bracketed name)" ;;
         esac
@@ -349,6 +779,93 @@ scan_persistence() {
             done
         done < "$ROOT/etc/passwd"
     fi
+}
+
+standard_ssh_entry() {
+    local file=$1 name=${1##*/} counterpart
+    # These are filename conventions, not a content or trust allowlist.
+    [ ! -d "$file" ] || return 1
+    case $name in
+        authorized_keys*|known_hosts*|config) return 0 ;;
+        id_*.pub) counterpart=${file%.pub} ;;
+        id_*) counterpart=$file.pub ;;
+        *) return 1 ;;
+    esac
+    [ -f "$counterpart" ] || [ -L "$counterpart" ]
+}
+
+inspect_staging_entry() {
+    local file=$1 location=$2 path=${1#"$ROOT"} relative=$3
+    local flags= mode magic level=INFO in_ssh=0 ssh_relative
+    walk_ok "$file" || return
+    if [ -n "$SELF" ] && [ "$file" -ef "$SELF" ]; then return; fi
+    case $relative in .*|*/.*) flags=hidden ;; esac
+    case $path in */.ssh/*)
+        in_ssh=1; ssh_relative=${path#*/.ssh/}
+        if [[ $ssh_relative == */* ]] || ! standard_ssh_entry "$file"; then
+            finding REVIEW SSH_NONSTANDARD_ENTRY "$path (unexpected SSH entry or unpaired id_* key; review filename and purpose)"
+        fi ;;
+    esac
+    # Do not open symlinks, directories, sockets, devices or named pipes.
+    if [ -L "$file" ]; then
+        if [ -n "$flags" ] || [ "$in_ssh" -eq 1 ]; then
+            finding INFO STAGING_SYMLINK "$path location=$location (symlink; target content not inspected)"
+        fi
+        return
+    fi
+    [ -f "$file" ] || return
+    STAGING_FILES=$((STAGING_FILES + 1))
+    mode=$(stat -c %a -- "$file" 2>/dev/null)
+    if [[ $mode =~ ^[0-7]{1,4}$ ]]; then
+        if [ "$((8#$mode & 0111))" -ne 0 ]; then flags="$flags executable"; level=REVIEW; fi
+    else gap "Cannot read staging file mode: $path"; mode=unknown; fi
+    if [ -r "$file" ]; then
+        magic=$(set -o pipefail; od -An -tx1 -N4 -- "$file" 2>/dev/null | tr -d '[:space:]') ||
+            gap "Cannot read staging file header: $path"
+        case $magic in
+            7f454c46*)
+                flags="$flags ELF"; level=REVIEW
+                if [ "$location" = temporary ] || [ "$in_ssh" -eq 1 ] || [[ $flags == hidden* ]]; then level=HIGH; fi ;;
+            2321*) flags="$flags shebang"; level=REVIEW ;;
+        esac
+    else gap "Cannot read staging file header: $path"; fi
+    [ -z "$flags" ] || finding "$level" STAGING_FILE "$path location=$location mode=$mode indicators=${flags# } (file evidence; not proof of malware)"
+}
+
+scan_staging_files() {
+    section 'Staging and home file sweep'
+    local dirs=(/tmp /var/tmp /dev/shm /run/shm /home /root)
+    local dir file name home unused canonical previous skip location relative
+    local visited=()
+    if [ -r "$ROOT/etc/passwd" ]; then
+        while IFS=: read -r name unused unused unused unused home unused; do
+            case $home in /*) dirs[${#dirs[@]}]=$home ;; esac
+        done < "$ROOT/etc/passwd"
+    else gap 'Local passwd file unavailable; custom home directories cannot be enumerated.'; fi
+    for dir in "${dirs[@]}"; do
+        [ -d "$ROOT$dir" ] || continue
+        canonical=$(readlink -f -- "$ROOT$dir" 2>/dev/null)
+        if [ -z "$canonical" ]; then gap "Cannot resolve sweep directory: $dir"; continue; fi
+        # Service accounts commonly use / or a virtual filesystem as a placeholder
+        # home. Never turn those into a recursive filesystem or procfs scan.
+        [ "$canonical" != "${ROOT:-/}" ] || continue
+        case ${canonical#"$ROOT"} in /|/proc|/proc/*|/sys|/sys/*|/dev|/run) continue ;; esac
+        skip=0
+        for previous in "${visited[@]}"; do
+            case $canonical/ in "$previous/"*) skip=1; break ;; esac
+        done
+        [ "$skip" -eq 0 ] || continue
+        visited[${#visited[@]}]=$canonical
+        location=home
+        case $dir in /tmp|/var/tmp|/dev/shm|/run/shm) location=temporary ;; esac
+        safe_line "Sweeping $dir ($location)"
+        while IFS= read -r -d '' file; do
+            relative=${file#"$ROOT$dir/"}
+            inspect_staging_entry "$file" "$location" "$relative"
+        done < <(walk "$ROOT$dir/" -print0)
+    done
+    safe_line "Staging/home regular files inspected: $STAGING_FILES (first four bytes only; symlink targets not opened)."
+    safe_line 'Home enumeration uses /home, /root and local passwd homes; / and virtual filesystem placeholder homes are excluded.'
 }
 
 scan_binaries() {
@@ -507,7 +1024,7 @@ main() {
     if [ "$use_sudo" -ne 0 ]; then printf '%s\n' '--sudo requires --host or --fleet.' >&2; return 64; fi
     if [ "$(uname -s)" != Linux ]; then printf 'Combotux requires Linux.\n' >&2; return 2; fi
     local tool
-    for tool in awk cat date find head readlink sed stat tr; do
+    for tool in awk cat date find head od readlink sed stat tr; do
         command -v "$tool" >/dev/null 2>&1 || { printf 'Missing required utility: %s\n' "$tool" >&2; return 2; }
     done
     stat -c %Y / >/dev/null 2>&1 || { printf 'GNU-compatible stat required.\n' >&2; return 2; }
@@ -521,12 +1038,15 @@ main() {
     if [ "$EUID" -ne 0 ]; then gap 'Running without root: process, home and persistence visibility may be limited.'; fi
     detect_os
     if [ -d "$PROC/1" ]; then scan_processes; else gap 'procfs unavailable; process checks skipped.'; fi
+    scan_network
+    scan_ssh_configs
     scan_units
     scan_persistence
+    scan_staging_files
     scan_binaries
     section 'Summary'
     safe_line "Findings: $FINDINGS (HIGH=$HIGH REVIEW=$REVIEW INFO=$INFO); coverage gaps: $GAPS"
-    safe_line "Inspected: $PROCESSES processes, $UNITS systemd entries, $FILES executable files."
+    safe_line "Inspected: $PROCESSES processes, $SOCKETS socket records, $SSH_CONFIGS SSH configs, $UNITS systemd entries, $STAGING_FILES staging/home files, $FILES executable files."
     safe_line 'No cleanup performed. Correlate findings with deployment history, logs and trusted evidence.'
     safe_line 'A live host can hide evidence; no findings does not establish that the host is clean.'
     [ "$GAPS" -eq 0 ] || return 2

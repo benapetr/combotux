@@ -2,7 +2,9 @@
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -47,6 +49,7 @@ stat() {
         %W) printf '%s\n' "${TEST_BIRTH:-0}" ;;
         %Y|%Z) printf '%s\n' "${TEST_CHANGED:-1799999900}" ;;
         %s) printf '100\n' ;;
+        %a) command stat -c %a -- "$path" 2>/dev/null || command stat -f %Lp "$path" ;;
     esac
 }
 '''
@@ -57,15 +60,33 @@ stat() {
         self.assertEqual(result.stderr, "", result.stderr)
         return result.stdout
 
-    def process(self, pid, comm, exe=None, args=None, flags=0, state="S"):
+    def process(self, pid, comm, exe=None, args=None, flags=0, state="S", uid=1000, ppid=1):
         directory = self.proc / str(pid)
         directory.mkdir()
         (directory / "comm").write_text(comm + "\n")
-        (directory / "status").write_text(f"State:\t{state} (state)\nUid:\t1000\t1000\t1000\t1000\n")
+        (directory / "status").write_text(f"State:\t{state} (state)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nPPid:\t{ppid}\n")
         (directory / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1 0 0 {flags} 0\n")
         (directory / "cmdline").write_bytes(b"" if args is None else b"\0".join(x.encode() for x in args) + b"\0")
+        (directory / "fd").mkdir()
         if exe is not None:
             (directory / "exe").symlink_to(exe)
+
+    @staticmethod
+    def socket_row(local_ip, local_port, peer_ip, peer_port, state, inode, retries=0, endian=sys.byteorder):
+        def encoded(ip):
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            data = socket.inet_pton(family, ip)
+            return "".join(f"{int.from_bytes(data[i:i+4], endian):08X}" for i in range(0, len(data), 4))
+        return (f" 0: {encoded(local_ip)}:{local_port:04X} {encoded(peer_ip)}:{peer_port:04X} {state} "
+                f"00000000:00000000 01:00000010 {retries:08X} 1000 0 {inode} 1\n")
+
+    def network_tables(self, **tables):
+        for protocol in ("tcp", "udp", *[p for p in ("tcp6", "udp6") if p in tables]):
+            self.file(f"proc/net/{protocol}", "sl local_address rem_address st queues timer retr uid timeout inode\n" +
+                      "".join(tables.get(protocol, [])))
+
+    def socket_owner(self, pid, inode, fd=3):
+        (self.proc / str(pid) / "fd" / str(fd)).symlink_to(f"socket:[{inode}]")
 
     def test_kernel_disguise_requires_userspace_executable(self):
         self.process(100, "[kworker]", "/tmp/.cache/deadbeef01234567", ["[kworker]"])
@@ -216,11 +237,15 @@ dpkg-query() {
     def test_scanning_keeps_fixture_content_and_metadata(self):
         self.file("/etc/cron.d/job", "* * * * * root /tmp/check\n")
         self.file("/usr/bin/tool", "payload", executable=True)
+        self.file("/etc/ssh/ssh_config", "ProxyCommand /bin/false\n")
+        self.file("/tmp/.staged", "#!/bin/sh\nexit 0\n", executable=True)
+        self.file("/root/.ssh/.id_l", "sensitive key material\n")
+        self.network_tables()
         def snapshot():
             return {str(p): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
                     for p in self.root.rglob("*") if p.is_file()}
         before = snapshot()
-        self.run_scan("scan_persistence; scan_binaries")
+        self.run_scan("scan_processes; scan_network; scan_ssh_configs; scan_persistence; scan_staging_files; scan_binaries")
         self.assertEqual(before, snapshot())
 
     def test_main_summary_exit_codes_and_forced_color(self):
@@ -229,8 +254,11 @@ dpkg-query() {
 uname() { echo Linux; }
 detect_os() { GAPS=0; }
 scan_processes() { :; }
+scan_network() { :; }
+scan_ssh_configs() { :; }
 scan_units() { :; }
 scan_persistence() { :; }
+scan_staging_files() { :; }
 scan_binaries() { :; }
 '''
         out = self.run_scan('main --no-color; echo "status=$?"', prelude)
@@ -354,7 +382,7 @@ ssh() { printf 'arg=<%s>\n' "$@"; cat > /dev/null; return 20; }
         # Plain bash -s remains usable in addition to the SSH wrapper.
         result = subprocess.run([BASH, "-s", "--", "--version"], input=SCRIPT.read_bytes(), capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(b"Combotux 0.2.0", result.stdout)
+        self.assertIn(b"Combotux 0.3.0", result.stdout)
 
     def test_mock_ssh_executes_streamed_payload(self):
         out = self.run_scan('main -h server --no-color; echo "status=$?"', r'''
@@ -364,7 +392,7 @@ ssh() {
     "$BASH" -c "$1 --version"
 }
 ''')
-        self.assertIn("Combotux 0.2.0", out)
+        self.assertIn("Combotux 0.3.0", out)
         self.assertIn("status=0", out)
 
     def test_sudo_failure_not_misclassified_as_findings(self):
@@ -388,6 +416,403 @@ ssh() {
             out = self.run_scan(f'TEST_SCAN_STATUS={code}; main -h server --no-color; echo "status=$?"', prelude)
             self.assertIn(f"scan exit={code}", out)
             self.assertIn(f"status={code}", out)
+
+    def test_public_connections_prioritize_ssh_and_interpreters(self):
+        self.process(100, "ssh", "/usr/bin/ssh", ["ssh", "server"])
+        self.process(101, "python3", "/usr/bin/python3", ["python3", "job.py"])
+        self.socket_owner(100, 10)
+        self.socket_owner(101, 11)
+        self.network_tables(tcp=[self.socket_row("10.0.0.1", 40001, "154.26.214.82", 443, "01", 10),
+                                 self.socket_row("10.0.0.1", 40002, "186.244.249.128", 443, "01", 11)])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=owned; }')
+        self.assertEqual(out.count("[HIGH] NET_PUBLIC_PEER"), 2)
+        self.assertIn("peer=154.26.214.82:443", out)
+        self.assertIn("peer=186.244.249.128:443", out)
+        self.assertIn("direction unconfirmed", out)
+        self.assertIn("Socket records inspected: 2", out)
+
+    def test_owned_normal_public_peer_is_review(self):
+        self.process(100, "webserver", "/usr/bin/webserver", ["webserver"])
+        self.socket_owner(100, 10)
+        self.network_tables(tcp=[self.socket_row("10.0.0.1", 443, "8.8.8.8", 51000, "01", 10)])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=owned; }')
+        self.assertIn("[REVIEW] NET_PUBLIC_PEER", out)
+        self.assertNotIn("[HIGH]", out)
+        self.assertIn("direction unconfirmed", out)
+
+    def test_syn_sent_retries_and_beacon_ports(self):
+        self.process(100, "worker", "/opt/worker", ["worker"])
+        for i in range(3):
+            self.socket_owner(100, i + 10, i + 3)
+        self.network_tables(tcp=[self.socket_row("10.0.0.1", 40000 + i, "139.180.139.228", port, "02", i + 10, retries=i)
+                                 for i, port in enumerate((5353, 8080, 8081))])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=unowned; }')
+        self.assertEqual(out.count("NET_SYN_SENT:"), 3)
+        self.assertIn("retransmits=2", out)
+        self.assertIn("firewall blocking is not established", out)
+
+    def test_suspicious_wildcard_and_loopback_listeners(self):
+        self.process(100, "redis-server", "/opt/.redis/server", ["redis-server"])
+        for i in range(3):
+            self.socket_owner(100, i + 10, i + 3)
+        self.network_tables(tcp=[self.socket_row(ip, port, "0.0.0.0", 0, "0A", i + 10)
+                                 for i, (ip, port) in enumerate((("127.0.0.1", 1080), ("0.0.0.0", 9444), ("127.0.0.1", 22001)))])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=unowned; }')
+        self.assertEqual(out.count("NET_SUSPICIOUS_LISTENER:"), 3)
+        self.assertIn("local=127.0.0.1:1080", out)
+        self.assertIn("local=0.0.0.0:9444", out)
+
+    def test_normal_package_owned_listener_not_flagged(self):
+        self.file("etc/passwd", "redis:x:1000:1000::/var/lib/redis:/bin/false\n")
+        self.process(100, "redis-server", "/usr/bin/redis-server", ["redis-server *:6379"])
+        self.socket_owner(100, 10)
+        self.network_tables(tcp=[self.socket_row("0.0.0.0", 6379, "0.0.0.0", 0, "0A", 10)])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=owned; }')
+        self.assertNotIn("NET_SUSPICIOUS_LISTENER", out)
+        self.assertNotIn("[GAP]", out)
+
+    def test_forked_package_owned_redis_listener_is_reviewed(self):
+        self.file("etc/passwd", "redis:x:1000:1000::/var/lib/redis:/bin/false\n")
+        self.process(100, "redis-server", "/usr/bin/redis-server", ["redis-server"], ppid=50)
+        self.socket_owner(100, 10)
+        self.network_tables(tcp=[self.socket_row("0.0.0.0", 9444, "0.0.0.0", 0, "0A", 10)])
+        out = self.run_scan("scan_processes; scan_network", 'ownership() { OWNER_STATUS=owned; }')
+        self.assertIn("expected_ppid=1", out)
+        self.assertIn("NET_SUSPICIOUS_LISTENER", out)
+
+    def test_udp_public_peer_and_bound_socket(self):
+        self.process(100, "worker", "/opt/worker", ["worker"])
+        self.socket_owner(100, 10)
+        self.socket_owner(100, 11, 4)
+        self.network_tables(udp=[self.socket_row("10.0.0.1", 45000, "8.8.8.8", 53, "01", 10),
+                                 self.socket_row("0.0.0.0", 5353, "0.0.0.0", 0, "07", 11)])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=unowned; }')
+        self.assertIn("NET_UDP_PUBLIC", out)
+        self.assertIn("UDP bound socket", out)
+
+    def test_ipv6_and_mapped_ipv4_public_peers(self):
+        self.process(100, "ssh", "/usr/bin/ssh", ["ssh"])
+        self.socket_owner(100, 10)
+        self.socket_owner(100, 11, 4)
+        self.network_tables(tcp6=[self.socket_row("::1", 40000, "2606:4700::1111", 443, "01", 10),
+                                  self.socket_row("::ffff:10.0.0.1", 40001, "::ffff:154.26.214.82", 443, "01", 11)])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=owned; }')
+        self.assertEqual(out.count("NET_PUBLIC_PEER:"), 2)
+        self.assertIn("[2606:4700:0000:0000:0000:0000:0000:1111]:443", out)
+
+    def test_private_special_and_documentation_peers_not_public(self):
+        peers = ["10.1.2.3", "127.0.0.1", "192.168.1.1", "172.16.0.1", "100.64.1.1", "169.254.1.1",
+                 "192.0.2.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255", "198.18.0.1"]
+        self.network_tables(tcp=[self.socket_row("10.0.0.1", 40000, ip, 443, "01", i + 10) for i, ip in enumerate(peers)],
+                            tcp6=[self.socket_row("::1", 40000, ip, 443, "01", i + 100)
+                                  for i, ip in enumerate(("::1", "fe80::1", "fd00::1", "2001:db8::1", "::ffff:192.168.1.1"))])
+        out = self.run_scan("scan_network")
+        self.assertNotIn("NET_PUBLIC_PEER", out)
+        self.assertNotIn("[GAP]", out)
+
+    def test_byte_order_decoding_on_both_architectures(self):
+        for endian in ("little", "big"):
+            self.network_tables(tcp=[self.socket_row("10.1.2.3", 12345, "154.26.214.82", 443, "01", 10, endian=endian)],
+                                tcp6=[self.socket_row("::1", 12345, "2606:4700::1111", 443, "01", 11, endian=endian)])
+            out = self.run_scan(f'socket_table "$PROC/net/tcp" tcp {int(endian == "little")}; '
+                                f'socket_table "$PROC/net/tcp6" tcp6 {int(endian == "little")}')
+            self.assertIn("10.1.2.3:12345|154.26.214.82:443", out)
+            self.assertIn("[2606:4700:0000:0000:0000:0000:0000:1111]:443", out)
+
+    def test_shared_socket_maps_all_owners_but_deduplicates_fds(self):
+        for pid in (100, 101):
+            self.process(pid, "worker", "/opt/worker", ["worker"])
+            self.socket_owner(pid, 10)
+        self.socket_owner(100, 10, 4)
+        self.network_tables(tcp=[self.socket_row("10.0.0.1", 40000, "8.8.8.8", 443, "01", 10)])
+        out = self.run_scan("scan_network", 'ownership() { OWNER_STATUS=unowned; }')
+        self.assertEqual(out.count("NET_PUBLIC_PEER:"), 2)
+        self.assertIn("pid=100", out)
+        self.assertIn("pid=101", out)
+
+    def test_unmapped_socket_is_reported_with_coverage_gap(self):
+        self.network_tables(tcp=[self.socket_row("10.0.0.1", 40000, "8.8.8.8", 443, "01", 10)])
+        out = self.run_scan("scan_network")
+        self.assertIn("NET_PUBLIC_PEER", out)
+        self.assertIn("pid=?", out)
+        self.assertIn("could not be mapped to a PID", out)
+
+    def test_malformed_socket_and_missing_tables_are_gaps(self):
+        self.network_tables(tcp=["invalid row\n"])
+        out = self.run_scan("scan_network")
+        self.assertIn("malformed socket-table records", out)
+        (self.proc / "net/tcp").unlink()
+        out = self.run_scan("scan_network")
+        self.assertIn("Cannot read socket table", out)
+
+    def test_inaccessible_fd_directory_is_a_coverage_gap(self):
+        self.process(100, "worker", "/opt/worker", ["worker"])
+        (self.proc / "100/fd").rmdir()
+        self.network_tables()
+        out = self.run_scan("scan_network")
+        self.assertIn("Cannot enumerate fd directories for 1 live processes", out)
+
+    def test_network_package_query_errors_do_not_mark_executable_unowned(self):
+        self.process(100, "worker", "/opt/worker", ["worker"])
+        self.socket_owner(100, 10)
+        self.network_tables(tcp=[self.socket_row("0.0.0.0", 1080, "0.0.0.0", 0, "0A", 10)])
+        out = self.run_scan("scan_network", 'PKG=rpm; ownership() { OWNER_STATUS=unknown; }')
+        self.assertIn("NET_LISTENER_UNATTRIBUTED", out)
+        self.assertNotIn("NET_SUSPICIOUS_LISTENER", out)
+        self.assertIn("Package ownership unknown for 1 network process executables", out)
+
+    def test_daemon_masquerades_and_wrong_user_parent(self):
+        self.file("etc/passwd", "root:x:0:0::/root:/bin/bash\ntunnelrelay:x:1000:1000::/srv/tunnel:/bin/bash\n")
+        self.process(100, "dbus-daemon", "/usr/bin/ssh", ["dbus-daemon"])
+        self.process(101, "systemd-logind", "/usr/lib/systemd/systemd-logind", ["systemd-logind"], ppid=50)
+        self.process(102, "auditd", "/root/.ssh/.sd", ["/root/.ssh/.sd"], uid=0)
+        out = self.run_scan("scan_processes")
+        self.assertIn("PROC_NAME_MISMATCH", out)
+        self.assertIn("daemon=dbus-daemon", out)
+        self.assertIn("daemon=systemd-logind uid=1000 user=tunnelrelay ppid=50", out)
+        self.assertIn("expected_uid=0", out)
+        self.assertIn("expected_ppid=1", out)
+        self.assertIn("daemon=auditd", out)
+
+    def test_legitimate_daemon_identity_and_truncation(self):
+        self.process(100, "systemd-logind", "/usr/lib/systemd/systemd-logind", ["/usr/lib/systemd/systemd-logind"], uid=0)
+        self.process(101, "very-long-proce", "/usr/bin/very-long-process-name", ["very-long-process-name"])
+        out = self.run_scan("scan_processes")
+        self.assertNotIn("PROC_DAEMON_IDENTITY", out)
+        self.assertNotIn("PROC_NAME_MISMATCH", out)
+
+    def test_shell_symlink_alias_is_not_masquerade(self):
+        binary = self.file("usr/bin/dash", "binary", executable=True)
+        (binary.parent / "sh").symlink_to(binary)
+        self.process(100, "sh", str(binary), ["sh", "job.sh"])
+        out = self.run_scan("scan_processes")
+        self.assertNotIn("PROC_NAME_MISMATCH", out)
+
+    def test_ssh_flags_redact_values_and_handle_clusters(self):
+        self.process(100, "dbus-daemon", "/usr/bin/ssh", ["dbus-daemon", "-vND127.0.0.1:1080", "-R", "22001:host:22",
+                                                            "-L8080:host:80", "-w", "any:any", "-F", "/root/.ssh/.cfg",
+                                                            "-o", "ProxyCommand=secret-command", "user@server"])
+        out = self.run_scan("scan_processes")
+        self.assertIn("SSH_PROCESS_FLAGS", out)
+        for flag in ("-N", "-D", "-R", "-L", "-w", "-F(non-default)", "-oproxycommand"):
+            self.assertIn(flag, out)
+        for secret in ("127.0.0.1:1080", "22001:host:22", "8080:host:80", "any:any", "secret-command", "user@server"):
+            self.assertNotIn(secret, out)
+
+    def test_ssh_normal_flags_and_remote_command_not_tunnel_flags(self):
+        self.process(100, "ssh", "/usr/bin/ssh", ["ssh", "-i", "/root/.ssh/id_ed25519", "-p22", "server", "command", "-R", "remote-data"])
+        self.process(101, "ssh", "/usr/bin/ssh", ["ssh", "-F", "/etc/ssh/ssh_config", "server"])
+        out = self.run_scan("scan_processes")
+        self.assertNotIn("SSH_PROCESS_FLAGS", out)
+
+    def test_ssh_options_after_destination_and_spaced_proxycommand(self):
+        self.process(100, "ssh", "/usr/bin/ssh", ["ssh", "server", "-NR22001:host:22", "-o", "  ProxyCommand=secret"])
+        out = self.run_scan("scan_processes")
+        self.assertIn("SSH_PROCESS_FLAGS", out)
+        self.assertIn("-N -R -oproxycommand", out)
+        self.assertNotIn("22001:host:22", out)
+        self.assertNotIn("secret", out)
+
+    def test_ssh_client_configuration_and_included_files(self):
+        self.file("etc/ssh/ssh_config", "# RemoteForward ignored\nInclude ssh_config.d/*.conf\nProxyCommand secret-command\nLocalCommand another-secret\n")
+        self.file("etc/ssh/ssh_config.d/forward.conf", "Host *\n  RemoteForward 22001 localhost:22\n  DynamicForward 1080\n")
+        out = self.run_scan("scan_ssh_configs")
+        for directive in ("proxycommand", "localcommand", "remoteforward", "dynamicforward"):
+            self.assertIn(f"directive={directive}", out)
+        self.assertIn("ssh_config.d/forward.conf:2", out)
+        self.assertNotIn("secret-command", out)
+        self.assertNotIn("another-secret", out)
+        self.assertIn("SSH configuration files inspected: 2", out)
+
+    def test_sshd_configuration_includes_and_match_context(self):
+        self.file("etc/ssh/sshd_config", "Include /srv/sshd/*.conf\nPermitRootLogin no\nGatewayPorts clientspecified\nMatch User tunnelrelay\n  AuthorizedKeysFile /srv/keys/%u\n")
+        self.file("srv/sshd/command.conf", "AuthorizedKeysCommand /opt/secret-key-command token\nPermitRootLogin yes\n")
+        out = self.run_scan("scan_ssh_configs")
+        for directive in ("authorizedkeyscommand", "authorizedkeysfile", "match", "permitrootlogin", "gatewayports"):
+            self.assertIn(f"directive={directive}", out)
+        self.assertIn("directive=permitrootlogin no", out)
+        self.assertIn("directive=permitrootlogin yes", out)
+        self.assertIn("directive=gatewayports clientspecified", out)
+        self.assertIn("SSH_SERVER_CONFIG", out)
+        self.assertNotIn("secret-key-command", out)
+        self.assertNotIn("tunnelrelay", out)
+
+    def test_user_ssh_include_relative_quoted_path_with_spaces(self):
+        self.file("etc/passwd", "alice:x:1000:1000::/srv/alice:/bin/bash\n")
+        self.file("srv/alice/.ssh/config", 'Include "conf space/*.conf"\n')
+        self.file("srv/alice/.ssh/conf space/tunnel.conf", "DynamicForward 1080\n")
+        out = self.run_scan("scan_ssh_configs")
+        self.assertIn("conf space/tunnel.conf:1 directive=dynamicforward", out)
+        self.assertIn("SSH configuration files inspected: 2", out)
+        self.assertNotIn("[GAP]", out)
+
+    def test_ssh_include_cycle_is_gap_and_no_infinite_recursion(self):
+        self.file("etc/ssh/sshd_config", "Include a.conf\n")
+        self.file("etc/ssh/a.conf", "Include b.conf\n")
+        self.file("etc/ssh/b.conf", "Include a.conf\n")
+        out = self.run_scan("scan_ssh_configs")
+        self.assertIn("SSH Include cycle", out)
+        self.assertIn("SSH configuration files inspected: 3", out)
+
+    def test_ssh_include_depth_is_bounded(self):
+        self.file("etc/ssh/ssh_config", "Include depth0.conf\n")
+        for i in range(18):
+            self.file(f"etc/ssh/depth{i}.conf", f"Include depth{i + 1}.conf\n")
+        out = self.run_scan("scan_ssh_configs")
+        self.assertIn("SSH Include depth limit", out)
+
+    def test_ssh_configuration_is_never_executed(self):
+        sentinel = self.root / "must-not-exist"
+        self.file("etc/ssh/ssh_config", f'ProxyCommand touch {sentinel}\nMatch exec "touch {sentinel}"\nInclude "$(touch {sentinel})"\n')
+        out = self.run_scan("scan_ssh_configs")
+        self.assertFalse(sentinel.exists())
+        self.assertIn("Unresolved SSH Include operand", out)
+        self.assertNotIn(str(sentinel), out)
+
+    def test_ssh_config_syntax_case_equals_and_comments(self):
+        self.file("etc/ssh/ssh_config", 'iNcLuDe = "client.conf" # comment\n')
+        self.file("etc/ssh/client.conf", 'rEmOtEfOrWaRd=22001 localhost:22\n# LocalCommand secret\n')
+        out = self.run_scan("scan_ssh_configs")
+        self.assertIn("directive=remoteforward", out)
+        self.assertNotIn("directive=localcommand", out)
+        self.assertNotIn("[GAP]", out)
+
+    def test_ssh_unmatched_include_is_valid_but_unclosed_quote_is_gap(self):
+        self.file("etc/ssh/ssh_config", 'Include missing/*.conf\nInclude "unclosed\n')
+        out = self.run_scan("scan_ssh_configs")
+        self.assertIn("unterminated quote", out)
+        self.assertEqual(out.count("[GAP]"), 1)
+
+    def test_ssh_config_truncation_is_gap(self):
+        self.file("etc/ssh/ssh_config", "# configuration\n")
+        out = self.run_scan("scan_ssh_configs", 'stat() { printf "300000\\n"; }')
+        self.assertIn("Only first 256 KiB of SSH configuration", out)
+
+    def test_ssh_missing_values_and_delimiter_paths_are_gaps(self):
+        self.file("etc/ssh/sshd_config", "PermitRootLogin yes\nGatewayPorts\nInclude /tmp/file|\n")
+        out = self.run_scan("scan_ssh_configs")
+        self.assertIn("directive without a value", out)
+        self.assertIn("unsupported delimiter in Include path", out)
+        self.assertNotIn("directive=gatewayports yes", out)
+
+    def test_staging_sweep_detects_supplied_hidden_samples(self):
+        self.file("etc/passwd", "alice:x:1000:1000::/srv/alice:/bin/bash\n")
+        for path in ("dev/shm/.q", "dev/shm/.h7", "srv/alice/.ssh/.sd"):
+            self.file(path).write_bytes(b"\x7fELF\x00payload")
+        for path in ("tmp/.wb2", "tmp/.dump.rb", "srv/alice/.ssh/.wd"):
+            self.file(path, "#!/bin/sh\nnever executed\n")
+        for path in ("srv/alice/.ssh/.id_l", "srv/alice/.ssh/.id_r"):
+            self.file(path, "PRIVATE CONTENT NOT TO PRINT")
+        out = self.run_scan("scan_staging_files")
+        for name in (".q", ".h7", ".sd", ".wb2", ".dump.rb", ".wd", ".id_l", ".id_r"):
+            self.assertIn(name, out)
+        self.assertIn("[HIGH] STAGING_FILE: /dev/shm/.q", out)
+        self.assertIn("indicators=hidden ELF", out)
+        self.assertIn("indicators=hidden shebang", out)
+        self.assertIn("SSH_NONSTANDARD_ENTRY", out)
+        self.assertNotIn("PRIVATE CONTENT NOT TO PRINT", out)
+        self.assertNotIn("never executed", out)
+
+    def test_staging_magic_without_execute_bit_or_suspicious_name(self):
+        self.file("tmp/ordinary-name").write_bytes(b"\x7fELF\x02\x01\x01\x00")
+        self.file("var/tmp/script.txt", "#!/usr/bin/env python3\nsecret-body\n")
+        self.file("tmp/plain.txt", "ELF is not magic; #! is not at offset zero\n")
+        out = self.run_scan("scan_staging_files")
+        self.assertIn("STAGING_FILE: /tmp/ordinary-name", out)
+        self.assertIn("indicators=ELF", out)
+        self.assertIn("indicators=shebang", out)
+        self.assertNotIn("STAGING_FILE: /tmp/plain.txt", out)
+        self.assertNotIn("secret-body", out)
+
+    def test_staging_detects_any_execute_bit(self):
+        for name, mode in (("owner", 0o700), ("group", 0o610), ("other", 0o601)):
+            self.file(f"tmp/{name}", "data").chmod(mode)
+        out = self.run_scan("scan_staging_files")
+        for name in ("owner", "group", "other"):
+            self.assertIn(f"STAGING_FILE: /tmp/{name}", out)
+        self.assertEqual(out.count("indicators=executable"), 3)
+
+    def test_standard_ssh_names_and_paired_keys_are_not_name_findings(self):
+        for name in ("authorized_keys", "authorized_keys2", "authorized_keys.backup", "known_hosts", "known_hosts.old",
+                     "config", "id_ed25519", "id_ed25519.pub", "id_rsa", "id_rsa.pub"):
+            self.file(f"home/alice/.ssh/{name}", "sensitive contents")
+        out = self.run_scan("scan_staging_files")
+        self.assertNotIn("SSH_NONSTANDARD_ENTRY", out)
+        self.assertNotIn("sensitive contents", out)
+
+    def test_unpaired_and_unexpected_ssh_keys_are_name_findings(self):
+        for name in ("id_rsa", "id_ed25519.pub", "other.pub", "rc", ".id_r"):
+            self.file(f"root/.ssh/{name}", "sensitive contents")
+        out = self.run_scan("scan_staging_files")
+        for name in ("id_rsa", "id_ed25519.pub", "other.pub", "rc", ".id_r"):
+            self.assertIn(f"SSH_NONSTANDARD_ENTRY: /root/.ssh/{name}", out)
+
+    def test_standard_ssh_name_does_not_hide_code_indicators(self):
+        self.file("root/.ssh/authorized_keys").write_bytes(b"\x7fELF\x00payload")
+        out = self.run_scan("scan_staging_files")
+        self.assertNotIn("SSH_NONSTANDARD_ENTRY", out)
+        self.assertIn("[HIGH] STAGING_FILE: /root/.ssh/authorized_keys", out)
+
+    def test_nested_ssh_entries_and_directories_are_reviewed(self):
+        self.file("root/.ssh/stash/authorized_keys", "data")
+        out = self.run_scan("scan_staging_files")
+        self.assertIn("SSH_NONSTANDARD_ENTRY: /root/.ssh/stash ", out)
+        self.assertIn("SSH_NONSTANDARD_ENTRY: /root/.ssh/stash/authorized_keys", out)
+
+    def test_staging_symlinks_and_special_files_are_not_opened(self):
+        target = self.file("opt/payload")
+        target.write_bytes(b"\x7fELF\x00payload")
+        directory = self.root / "root/.ssh"
+        directory.mkdir(parents=True)
+        (directory / ".sd").symlink_to(target)
+        os.mkfifo(directory / ".fifo")
+        (directory / ".link-to-fifo").symlink_to(directory / ".fifo")
+        out = self.run_scan("scan_staging_files")
+        self.assertIn("STAGING_SYMLINK: /root/.ssh/.sd", out)
+        self.assertNotIn("STAGING_FILE: /root/.ssh/.sd", out)
+        self.assertNotIn("indicators=hidden ELF", out)
+        self.assertNotIn("STAGING_FILE: /root/.ssh/.fifo", out)
+        self.assertIn("SSH_NONSTANDARD_ENTRY: /root/.ssh/.fifo", out)
+
+    def test_staging_deduplicates_shm_aliases_and_nested_homes(self):
+        self.file("etc/passwd", "alice:x:1000:1000::/home/alice:/bin/bash\n")
+        self.file("home/alice/.hidden", "data")
+        self.file("dev/shm/.q", "data")
+        (self.root / "run").mkdir()
+        (self.root / "run/shm").symlink_to(self.root / "dev/shm")
+        out = self.run_scan("scan_staging_files")
+        self.assertEqual(out.count("STAGING_FILE: /home/alice/.hidden"), 1)
+        self.assertIn("Staging/home regular files inspected: 2", out)
+        self.assertNotIn("STAGING_FILE: /run/shm/.q", out)
+
+    def test_staging_excludes_scanner_itself(self):
+        self.file("tmp/combotux.sh", "#!/bin/bash\n", executable=True)
+        out = self.run_scan('SELF=$ROOT/tmp/combotux.sh; scan_staging_files')
+        self.assertNotIn("STAGING_FILE: /tmp/combotux.sh", out)
+        self.assertIn("regular files inspected: 0", out)
+
+    def test_staging_does_not_traverse_root_or_proc_placeholder_homes(self):
+        self.file("etc/passwd", "daemon:x:1:1::/:/bin/false\nproc:x:2:2::/proc:/bin/false\n")
+        self.file(".outside-scope", "data")
+        self.file("proc/.outside-scope", "data")
+        out = self.run_scan("scan_staging_files")
+        self.assertNotIn(".outside-scope", out)
+        self.assertIn("regular files inspected: 0", out)
+
+    def test_staging_header_and_traversal_failures_are_gaps(self):
+        self.file("tmp/.payload", "data")
+        out = self.run_scan("scan_staging_files", 'od() { return 1; }')
+        self.assertIn("Cannot read staging file header", out)
+        out = self.run_scan("scan_staging_files", 'find() { return 1; }')
+        self.assertIn("Directory traversal failed", out)
+
+    def test_staging_hidden_parent_and_terminal_controls(self):
+        self.file("home/alice/.cache/visible", "data")
+        self.file("tmp/.bad\x1b[2J\nname", "data")
+        out = self.run_scan("scan_staging_files")
+        self.assertIn("STAGING_FILE: /home/alice/.cache/visible", out)
+        self.assertIn("/tmp/.bad?[2J?name", out)
+        self.assertNotIn("\x1b", out)
 
 
 if __name__ == "__main__":

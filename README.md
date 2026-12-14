@@ -97,9 +97,13 @@ also count as coverage gaps. All findings are still printed in an incomplete sca
 
 | Area | Evidence reported |
 | --- | --- |
-| Process identity | Bracketed userspace names resembling kernel threads; hex names of at least 12 characters in comm, argv[0], or executable basename |
+| Process identity | Bracketed userspace names resembling kernel threads; hex names; comm/argv[0]/executable mismatches; daemon path, user and parent profiles |
 | Process executable | Execution from temporary/device locations; hidden path components; deleted executables; memfd executables; recent executable timestamps |
 | Interpreted processes | Absolute temporary-path arguments, labeled as possible data rather than assumed executable code |
+| Network | TCP/UDP IPv4/IPv6 socket tables, inode-to-PID attribution, public peers, SYN-SENT/retransmits, and unusual owners of wildcard/loopback listeners |
+| SSH processes | Tunnel, proxy and agent-forwarding options, with values redacted |
+| SSH configuration | Client forwarding/proxy directives and server authentication, Match, root-login and gateway directives, including statically followed Include files |
+| Staged files | Hidden paths, ELF magic, shebangs and any execute bit throughout temporary directories and local homes; unexpected SSH filenames and unpaired keys |
 | Systemd | System and user units, timers, drop-ins, enablement links, transient/generated units, generators, and standard per-user unit directories from local passwd homes |
 | Unit provenance | RPM/dpkg ownership, recent timestamps, timer presence, suspicious link targets and configuration references |
 | Other persistence | Cron and at spools, SysV init scripts, Upstart jobs, rc.local, inittab, shell startup files, SSH rc files and loader configuration |
@@ -132,6 +136,140 @@ Persistence content is scanned as text, with a 256 KiB limit per file; truncatio
 is reported as a coverage gap. No configuration is sourced and no discovered
 executable is run. Masked systemd links to `/dev/null` are recognized. Timer
 presence is reported without assuming the timer is enabled or active.
+
+## Staging and home file sweep
+
+Every scan recursively sweeps `/tmp`, `/var/tmp`, `/dev/shm`, `/run/shm`, `/home`,
+`/root`, and additional absolute home directories listed in local `/etc/passwd`.
+It checks files on disk regardless of whether a process is running from them.
+Symlink aliases and homes already covered by an earlier directory are skipped.
+Service-account placeholder homes `/`, `/proc`, `/sys`, `/dev`, and `/run` are
+excluded, including paths inside procfs/sysfs. User homes provided only by NSS
+outside `/home` or `/root` are not discovered.
+
+`STAGING_FILE` reports one or more indicators for each matching regular file:
+
+- A dotfile name or a hidden parent within the sweep directory.
+- The first four bytes are ELF magic (`7f 45 4c 46`), even without execute bits.
+- The file begins with `#!`, even without execute bits.
+- Any owner, group, or other execute bit is set.
+
+Hidden data alone is INFO. Code/execute indicators are REVIEW; ELF magic in a
+temporary location, hidden path, or SSH directory raises priority to HIGH.
+These are inspection cues, not a malware verdict. Normal home configuration,
+caches, developer environments and temporary installer payloads can produce
+many legitimate findings. Magic bytes alone do not validate a complete ELF file.
+
+`SSH_NONSTANDARD_ENTRY` reviews entries inside `.ssh` directories encountered
+by the sweep. The filename conventions are `authorized_keys*`, `known_hosts*`,
+`config`, or matching `id_*` and `id_*.pub` files. Unpaired private/public keys,
+arbitrary `.pub` files, dotfiles such as `.sd`/`.id_l`/`.id_r`, and subdirectories
+are reported. Nested entries below unexpected subdirectories are reported too.
+Other legitimate names such as `rc`, certificate files, and custom key names
+require administrator review. Conventional names still undergo the same regular
+file checks; they do not suppress ELF, shebang or execute-bit indicators.
+
+Only four content bytes per regular file are read. File contents, key material,
+and script bodies are never printed. Symlink targets are not opened for content;
+hidden/SSH symlinks are reported separately as `STAGING_SYMLINK`. Directories,
+devices, sockets and FIFOs are never opened as file payloads. Symlinked directory
+entries are not followed, although an explicitly selected sweep root can itself
+be a symlink. Unreadable headers, unavailable mode metadata and traversal errors
+produce coverage gaps. The scanner's own script inode is excluded.
+
+This recursive sweep can be expensive on large homes and service-account data
+directories. It has no age/depth filter and crosses nested mounts. `--days` only
+controls the existing recency checks; it does not exclude old staged files.
+Directory enumeration, metadata, and content reads are live snapshots, so file
+replacement races remain possible.
+
+## Network and identity evidence
+
+Combotux reads `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp` and, when present,
+`/proc/net/udp6`. It matches socket inodes against `/proc/PID/fd` links. It does
+not invoke `ss`, `netstat`, DNS lookups, packet capture, or active network probes.
+Address decoding supports native little/big endian layouts and IPv4-mapped IPv6.
+Shared sockets list each visible owning PID, without repeating duplicate file
+descriptors within a PID.
+
+- `NET_PUBLIC_PEER` reports established TCP connections with a public peer.
+  SSH, interpreter, unowned executable and unusual-identity owners raise the
+  priority to HIGH. Other owners produce REVIEW findings. This includes ordinary
+  administration and application traffic.
+- `NET_SYN_SENT` reports public-peer connection attempts and the snapshot's
+  retransmit count, including zero. Retransmits can suggest repeated attempts;
+  one snapshot does not establish a periodic beacon or prove firewall blocking.
+- `NET_SUSPICIOUS_LISTENER` reports wildcard/loopback TCP listeners or UDP bound
+  sockets owned by unowned executables, SSH, interpreters, suspicious paths, or
+  processes that deviate from their identity profile.
+- `NET_UDP_PUBLIC` reports UDP sockets with a public remote endpoint, without
+  implying TCP-style establishment.
+
+Procfs does not reliably establish which side initiated an established TCP
+connection. These findings say **possibly outbound, direction unconfirmed**;
+inbound client connections also appear. Remote forwarding listeners on another
+machine cannot be observed from the local socket table. SSH process flags can
+still reveal the local request to establish a reverse tunnel.
+
+Public-address classification conservatively excludes common private, loopback,
+link-local, shared-address, documentation, benchmarking, multicast and reserved
+ranges. It is an address heuristic, not a routing lookup or a complete IANA
+special-purpose registry. Private-peer traffic is not exhaustively assessed.
+Only the current network namespace is inspected. Missing tables, malformed
+records, inaccessible fd directories, failed ownership queries and selected
+sockets without an attributable PID produce coverage gaps. Unattributed listeners
+are reported separately; unknown ownership is never treated as proven unowned.
+
+`PROC_NAME_MISMATCH` compares comm and argv[0] with the executable basename,
+allowing Linux comm truncation and verified executable aliases in standard paths.
+Process-title changes, interpreter scripts and nonstandard aliases can still
+produce legitimate findings. `PROC_DAEMON_IDENTITY` uses this initial baseline:
+
+| Claimed daemon | Expected executable paths | Expected user | Expected parent |
+| --- | --- | --- | --- |
+| systemd-logind | `/usr/lib/systemd/systemd-logind`, `/lib/systemd/systemd-logind` | UID 0 | PID 1 |
+| auditd | `/usr/sbin/auditd`, `/sbin/auditd` | UID 0 | PID 1 |
+| rsyslogd | `/usr/sbin/rsyslogd`, `/sbin/rsyslogd` | UID 0 | PID 1 |
+| redis-server | `/usr/bin/redis-server`, `/usr/sbin/redis-server` | redis | PID 1 |
+| dbus-daemon | `/usr/bin/dbus-daemon`, `/bin/dbus-daemon` | Any (system/session variants) | Any |
+
+Path deviations are HIGH; user/parent deviations are REVIEW. Different service
+users, privilege dropping, alternate supervisors, containers, and legitimate
+daemon children can deviate from this baseline. User names come from local
+`/etc/passwd`; external NSS accounts are not resolved. A forked package-owned
+Redis process can be reviewed because of its unexpected parent even when its
+executable and display name match.
+
+## SSH inspection
+
+`SSH_PROCESS_FLAGS` recognizes `-D`, `-R`, `-L`, `-w`, `-N`, non-default `-F`,
+`ProxyCommand` and forwarding directives supplied through `-o`. It also reports
+`-A`/agent-forwarding configuration. Clustered and attached options, and options
+after the destination, are recognized. Parsing stops at the remote command.
+The finding prints option names only, without destinations, command strings,
+configuration-file values or a complete argument list.
+
+Client configuration inspection covers local passwd homes' `~/.ssh/config` and
+`/etc/ssh/ssh_config*`. It reports RemoteForward, DynamicForward, LocalForward,
+ProxyCommand, LocalCommand and ForwardAgent. Server inspection covers
+`/etc/ssh/sshd_config*` and reports AuthorizedKeysFile, AuthorizedKeysCommand,
+Match, PermitRootLogin and GatewayPorts. Includes outside these directories are
+followed too. Reports identify file/line and directive; command values are
+redacted. Recognized PermitRootLogin and GatewayPorts enum values are shown.
+
+Include parsing handles relative paths, multiple operands, quotes, globs and
+ordinary per-user `~/` paths. It detects cycles and limits recursion to 16 files
+per chain. Unresolved environment/percent tokens, named-user tilde expansion,
+unsupported continuations and truncation are recorded as coverage gaps. Include
+globs with no matches are valid. Matching configuration backups and drop-in
+directories are inventoried even if not active.
+
+These are **textual directives present**, not an evaluation of effective SSH
+policy or evidence that a setting changed. Compare with a trusted baseline and
+the surrounding Host/Match context. The scanner never invokes ssh/sshd to
+evaluate discovered configuration, never executes Match/ProxyCommand/LocalCommand
+content, and does not inspect private keys or authorized-key contents. Alternate
+configuration paths selected by running ssh/sshd processes require manual review.
 
 ## Reading the report
 
@@ -167,6 +305,9 @@ shared libraries are not exhaustively covered. Executable scanning checks regula
 files, rather than following arbitrary symlinks throughout the filesystem.
 Configuration pattern checks are intentionally simple and can miss obfuscation,
 multiline constructions, and other persistence mechanisms.
+Network/process snapshots are not atomic; PID reuse and short-lived sockets can
+affect attribution. Socket ownership does not establish which process originally
+created an inherited or passed file descriptor.
 
 "Read-only" means Combotux issues inspection commands and does not intentionally
 change configuration or remediate the host. Reads may update access times and
@@ -196,4 +337,8 @@ counterpart when applicable.
 Technical references:
 [systemd unit load paths](https://www.freedesktop.org/software/systemd/man/247/systemd.unit.html),
 [GNU file timestamps](https://www.gnu.org/software/coreutils/manual/html_node/File-timestamps.html),
-and [Linux proc_pid_exe](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html).
+[Linux proc_pid_exe](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html),
+[kernel proc TCP format](https://docs.kernel.org/5.19/networking/proc_net_tcp.html),
+[SSH options](https://man.openbsd.org/ssh.1),
+[SSH client configuration](https://man.openbsd.org/ssh_config.5), and
+[SSH server configuration](https://man.openbsd.org/sshd_config.5).
